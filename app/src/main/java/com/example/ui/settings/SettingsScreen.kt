@@ -1,0 +1,388 @@
+package com.example.ui.settings
+
+import android.content.Intent
+import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BatteryAlert
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.EventNote
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.RssFeed
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Subtitles
+import androidx.compose.material.icons.outlined.TipsAndUpdates
+import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.icons.UdmPixelIcons
+import com.example.ui.theme.LocalUdmColors
+import com.example.viewmodel.UdmViewModel
+
+private data class SettingsRowDef(
+  val dest: SettingsDest,
+  val group: String,
+  val icon: ImageVector,
+  val label: String,
+  val value: String,
+  val keywords: String = ""
+)
+
+@Composable
+fun SettingsScreen(
+  viewModel: UdmViewModel,
+  modifier: Modifier = Modifier
+) {
+  val colors = LocalUdmColors.current
+  val context = LocalContext.current
+  val keyboard = LocalSoftwareKeyboardController.current
+  val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val isBatteryOptimized by viewModel.isBatteryOptimized.collectAsStateWithLifecycle()
+  val searchSources by viewModel.searchSources.collectAsStateWithLifecycle()
+  val feeds by viewModel.feeds.collectAsStateWithLifecycle()
+  val watches by viewModel.watches.collectAsStateWithLifecycle()
+
+  var activeSubScreen by remember { mutableStateOf<SettingsDest?>(null) }
+  var searchQuery by remember { mutableStateOf("") }
+
+  if (activeSubScreen != null) {
+    SettingsSubScreenHost(
+      dest = activeSubScreen!!,
+      viewModel = viewModel,
+      onBack = { activeSubScreen = null }
+    )
+    return
+  }
+
+  val enabledSources = searchSources.count { it.enabled }.coerceAtLeast(1)
+  val speedSummary =
+    "${if (settings.speedLimitKbps <= 0) "Unlimited" else "${settings.speedLimitKbps} KB/s"} · ${settings.maxConcurrentDownloads} at a ti..."
+  val debridActive =
+    settings.realDebridTokenEnc.isNotBlank() || settings.torBoxTokenEnc.isNotBlank() || settings.allDebridTokenEnc.isNotBlank()
+
+  val allRows =
+    remember(settings, enabledSources, feeds.size, watches.size, debridActive) {
+      listOf(
+        // App
+        SettingsRowDef(SettingsDest.ABOUT, "App", Icons.Outlined.Info, "About", "1.5", "version license credits"),
+        SettingsRowDef(SettingsDest.UPDATES, "App", Icons.Outlined.Download, "Updates", if (settings.autoCheckUpdates) "Checks daily" else "Manual", "version check"),
+        SettingsRowDef(SettingsDest.STATS, "App", Icons.Outlined.GridView, "Stats", "Your downloads, by...", "analytics data"),
+        SettingsRowDef(SettingsDest.TIPS, "App", Icons.Outlined.TipsAndUpdates, "Tips", "Guides to what UDM...", "help guide"),
+        // General
+        SettingsRowDef(SettingsDest.APPEARANCE, "General", Icons.Outlined.Palette, "Appearance", "${settings.themeMode.label} · ${settings.accentPreset.label}", "oled dim light theme accent font"),
+        SettingsRowDef(SettingsDest.ASSISTANT, "General", Icons.Outlined.AutoAwesome, "Assistant", if (settings.assistantEnabled) "Experimental · On" else "Experimental · Off", "ai key"),
+        SettingsRowDef(
+          SettingsDest.BROWSER,
+          "General",
+          Icons.Outlined.Public,
+          "Browser",
+          when {
+            settings.adBlockEnabled && settings.blockPopupAds -> "Ads & pop-ups blocked"
+            settings.adBlockEnabled -> "Ad blocking on"
+            settings.blockPopupAds -> "Pop-ups blocked"
+            else -> "Blocking off"
+          },
+          "filter lists popup adblock search engine text size pull to refresh"
+        ),
+        SettingsRowDef(SettingsDest.NOTIFICATIONS, "General", Icons.Outlined.Notifications, "Notifications", if (settings.notificationsEnabled) "On" else "Off", "alerts"),
+        SettingsRowDef(SettingsDest.BACKUP, "General", Icons.Outlined.Upload, "Backup and restore", "Settings and downl...", "export import json"),
+        // Finding things
+        SettingsRowDef(SettingsDest.SEARCH_SOURCES, "Finding things", Icons.Outlined.Search, "Search sources", "$enabledSources on", "providers torznab"),
+        SettingsRowDef(SettingsDest.AUTO_DOWNLOAD, "Finding things", Icons.Outlined.RssFeed, "Auto-download", if (feeds.isEmpty()) "Off" else "${feeds.size} feeds", "rss atom feed rules"),
+        SettingsRowDef(SettingsDest.SUBTITLES, "Finding things", Icons.Outlined.Subtitles, "Subtitles", "On", "opensubtitles language srt"),
+        // Transfers
+        SettingsRowDef(SettingsDest.ADDING_FINISHING, "Transfers", Icons.Outlined.CreateNewFolder, "Adding and finishing", "${settings.partsCount} parts", "multipart chunks"),
+        SettingsRowDef(SettingsDest.VIDEO_SITES, "Transfers", Icons.Outlined.Videocam, "Video sites", "Video · ${settings.videoDefaultQuality}", "youtube instagram audio"),
+        SettingsRowDef(SettingsDest.DEBRID, "Transfers", Icons.Outlined.CloudQueue, "Debrid services", if (debridActive) "Connected" else "Off", "real-debrid torbox alldebrid"),
+        SettingsRowDef(SettingsDest.SPEED_SHARING, "Transfers", Icons.Outlined.Speed, "Speed and sharing", speedSummary, "limit concurrent"),
+        SettingsRowDef(SettingsDest.STORAGE, "Transfers", Icons.Outlined.FolderOpen, "Storage", settings.storageDisplayPath, "saf folder directory"),
+        SettingsRowDef(SettingsDest.SCHEDULING, "Transfers", Icons.Outlined.Schedule, "Scheduling", if (settings.schedulingEnabled) "On" else "Off", "window time"),
+        SettingsRowDef(SettingsDest.WATCHES, "Transfers", Icons.Outlined.EventNote, "Watches", if (watches.isEmpty()) "None" else "${watches.size} active", "monitor page"),
+        // Network and power
+        SettingsRowDef(SettingsDest.NETWORK, "Network and power", Icons.Outlined.Wifi, "Network", if (settings.wifiOnly) "Wi-Fi only" else "Any network", "vpn wifi"),
+        SettingsRowDef(SettingsDest.POWER, "Network and power", Icons.Outlined.BatteryAlert, "Power", "Pause below ${settings.pauseBelowBatteryPercent}%", "battery charging")
+      )
+    }
+
+  val visibleRows =
+    remember(allRows, searchQuery) {
+      if (searchQuery.isBlank()) allRows
+      else {
+        val q = searchQuery.trim().lowercase()
+        allRows.filter {
+          it.label.lowercase().contains(q) ||
+            it.value.lowercase().contains(q) ||
+            it.keywords.lowercase().contains(q)
+        }
+      }
+    }
+
+  val grouped = remember(visibleRows) { visibleRows.groupBy { it.group } }
+
+  LazyColumn(
+    modifier = modifier.fillMaxSize().background(colors.background),
+    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp)
+  ) {
+    // Header matching Screenshot 2
+    item {
+      Text(
+        "SETTINGS",
+        style = MaterialTheme.typography.titleLarge,
+        color = colors.textPrimary,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.8.sp,
+        modifier = Modifier.padding(vertical = 4.dp)
+      )
+    }
+
+    // Search settings bar matching Screenshot 2
+    item {
+      OutlinedTextField(
+        value = searchQuery,
+        onValueChange = { searchQuery = it },
+        placeholder = { Text("Search settings", color = colors.textSecondary, fontSize = 15.sp) },
+        leadingIcon = {
+          Icon(
+            imageVector = UdmPixelIcons.Search,
+            contentDescription = null,
+            tint = colors.textSecondary,
+            modifier = Modifier.size(18.dp)
+          )
+        },
+        trailingIcon = {
+          if (searchQuery.isNotEmpty()) {
+            IconButton(onClick = { searchQuery = "" }) {
+              Icon(Icons.Default.Close, contentDescription = "Clear", tint = colors.textSecondary)
+            }
+          }
+        },
+        singleLine = true,
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = colors.card,
+            unfocusedContainerColor = colors.card,
+            focusedBorderColor = colors.accent,
+            unfocusedBorderColor = colors.border,
+            focusedTextColor = colors.textPrimary,
+            unfocusedTextColor = colors.textPrimary,
+            cursorColor = colors.accent
+          ),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().testTag("settings_search_input")
+      )
+    }
+
+    // Needs attention section matching Screenshot 2
+    if (searchQuery.isBlank() && isBatteryOptimized) {
+      item {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Needs attention",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(start = 2.dp, top = 4.dp)
+          )
+          Surface(
+            color = colors.warningSurface,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, colors.warningBorder),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Row(
+              modifier = Modifier.padding(16.dp),
+              verticalAlignment = Alignment.Top
+            ) {
+              Icon(
+                imageVector = UdmPixelIcons.WarningDiamond,
+                contentDescription = null,
+                tint = colors.warning,
+                modifier = Modifier.size(20.dp).padding(top = 2.dp)
+              )
+              Spacer(Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  "Android may stop downloads to save battery",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = colors.textPrimary,
+                  fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                  onClick = {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    runCatching { context.startActivity(intent) }
+                    viewModel.refreshSystemWarnings()
+                  },
+                  border = BorderStroke(1.dp, colors.border),
+                  colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.raised),
+                  shape = RoundedCornerShape(10.dp),
+                  modifier = Modifier.height(42.dp).testTag("settings_allow_background_button")
+                ) {
+                  Text(
+                    "Allow background",
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Grouped Settings Cards matching Screenshot 2
+    grouped.forEach { (groupName, rows) ->
+      item(key = groupName) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            groupName,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(start = 2.dp, top = 6.dp)
+          )
+          Surface(
+            color = colors.card,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Column {
+              rows.forEachIndexed { idx, row ->
+                SettingsListRow(
+                  row = row,
+                  onClick = {
+                    keyboard?.hide()
+                    searchQuery = ""
+                    activeSubScreen = row.dest
+                  }
+                )
+                if (idx < rows.lastIndex) {
+                  HorizontalDivider(
+                    color = colors.border.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(start = 60.dp)
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsListRow(
+  row: SettingsRowDef,
+  onClick: () -> Unit
+) {
+  val colors = LocalUdmColors.current
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .clickable(onClick = onClick)
+        .padding(horizontal = 14.dp, vertical = 12.dp)
+        .testTag("settings_row_${row.dest.name}"),
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Surface(
+      color = colors.raised,
+      shape = RoundedCornerShape(10.dp),
+      modifier = Modifier.size(34.dp)
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = row.icon,
+          contentDescription = null,
+          tint = colors.textSecondary,
+          modifier = Modifier.size(18.dp)
+        )
+      }
+    }
+    Spacer(Modifier.width(14.dp))
+    Text(
+      row.label,
+      style = MaterialTheme.typography.bodyLarge,
+      color = colors.textPrimary,
+      fontWeight = FontWeight.Medium,
+      modifier = Modifier.weight(1f),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
+    Spacer(Modifier.width(8.dp))
+    Text(
+      row.value,
+      style = MaterialTheme.typography.bodySmall,
+      color = colors.textSecondary,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis
+    )
+    Spacer(Modifier.width(6.dp))
+    Icon(
+      imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+      contentDescription = null,
+      tint = colors.textSecondary,
+      modifier = Modifier.size(18.dp)
+    )
+  }
+}

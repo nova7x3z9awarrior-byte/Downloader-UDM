@@ -1,0 +1,1110 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.webkit.WebView
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.UdmApplication
+import com.example.data.BookmarkEntity
+import com.example.data.BrowserTabEntity
+import com.example.data.DownloadEntity
+import com.example.data.FeedEntity
+import com.example.data.FilterListEntity
+import com.example.data.HistoryEntity
+import com.example.data.RecentSearchEntity
+import com.example.data.SavedCredentialEntity
+import com.example.data.SearchSourceEntity
+import com.example.data.SecureCrypto
+import com.example.data.SiteRuleEntity
+import com.example.data.TransferKind
+import com.example.data.TransferStatus
+import com.example.data.UdmSettings
+import com.example.data.WatchEntity
+import com.example.engine.AdBlockStats
+import com.example.engine.DebridStatusResult
+import com.example.engine.DetectedMediaItem
+import com.example.engine.FormatUtils
+import com.example.engine.MediaSniffer
+import com.example.engine.SearchResultItem
+import com.example.engine.SubtitleSearchResult
+import com.example.engine.TorrentFileEntry
+import com.example.engine.TorrentParser
+import com.example.service.DownloadForegroundService
+import com.example.service.FeedSyncWorker
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+class UdmViewModel(application: Application) : AndroidViewModel(application) {
+  private val app = application as UdmApplication
+  private val db = app.database
+
+  val settings: StateFlow<UdmSettings> =
+    app.settingsStore.settingsFlow.stateIn(
+      viewModelScope,
+      SharingStarted.WhileSubscribed(5000),
+      UdmSettings()
+    )
+
+  val downloads: StateFlow<List<DownloadEntity>> =
+    db.downloadDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val bookmarks: StateFlow<List<BookmarkEntity>> =
+    db.bookmarkDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val history: StateFlow<List<HistoryEntity>> =
+    db.historyDao().observeRecent().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val recentSearches: StateFlow<List<RecentSearchEntity>> =
+    db.recentSearchDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val searchSources: StateFlow<List<SearchSourceEntity>> =
+    db.searchSourceDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val filterLists: StateFlow<List<FilterListEntity>> =
+    db.filterListDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val siteRules: StateFlow<List<SiteRuleEntity>> =
+    db.siteRuleDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val feeds: StateFlow<List<FeedEntity>> =
+    db.feedDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val watches: StateFlow<List<WatchEntity>> =
+    db.watchDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val savedCredentials: StateFlow<List<SavedCredentialEntity>> =
+    db.savedCredentialDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val adBlockStats: StateFlow<AdBlockStats> = app.adBlockEngine.stats
+
+  private val _currentTab = MutableStateFlow(MainTab.TRANSFERS)
+  val currentTab: StateFlow<MainTab> = _currentTab.asStateFlow()
+
+  private val _transferFilter = MutableStateFlow(TransferFilter.ALL)
+  val transferFilter: StateFlow<TransferFilter> = _transferFilter.asStateFlow()
+
+  private val _transferSort = MutableStateFlow(TransferSort.NEWEST)
+  val transferSort: StateFlow<TransferSort> = _transferSort.asStateFlow()
+
+  private val _clipboardLink = MutableStateFlow<String?>(null)
+  val clipboardLink: StateFlow<String?> = _clipboardLink.asStateFlow()
+
+  private val _dismissedClipboard = MutableStateFlow<String?>(null)
+
+  private val _searchState = MutableStateFlow(SearchUiState())
+  val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+  private val _browserTabs = MutableStateFlow<List<BrowserTabState>>(listOf(BrowserTabState(id = UUID.randomUUID().toString())))
+  val browserTabs: StateFlow<List<BrowserTabState>> = _browserTabs.asStateFlow()
+
+  private val _activeBrowserTabId = MutableStateFlow(_browserTabs.value.first().id)
+  val activeBrowserTabId: StateFlow<String> = _activeBrowserTabId.asStateFlow()
+
+  // Live WebView registry so switching tabs/bottom-nav preserves page state without leaking
+  val webViewPool = mutableMapOf<String, WebView>()
+
+  private val _isScanningBrowserMedia = MutableStateFlow(false)
+  val isScanningBrowserMedia: StateFlow<Boolean> = _isScanningBrowserMedia.asStateFlow()
+
+  private val _pendingTorrent = MutableStateFlow<PendingTorrentDialog?>(null)
+  val pendingTorrent: StateFlow<PendingTorrentDialog?> = _pendingTorrent.asStateFlow()
+
+  private val _pendingExtraction = MutableStateFlow<PendingExtractionDialog?>(null)
+  val pendingExtraction: StateFlow<PendingExtractionDialog?> = _pendingExtraction.asStateFlow()
+
+  private val _pendingRelink = MutableStateFlow<PendingRelinkDialog?>(null)
+  val pendingRelink: StateFlow<PendingRelinkDialog?> = _pendingRelink.asStateFlow()
+
+  private val _subtitleDialog = MutableStateFlow(SubtitleDialogState())
+  val subtitleDialog: StateFlow<SubtitleDialogState> = _subtitleDialog.asStateFlow()
+
+  private val _debridStatuses = MutableStateFlow<List<DebridStatusResult>>(emptyList())
+  val debridStatuses: StateFlow<List<DebridStatusResult>> = _debridStatuses.asStateFlow()
+
+  private val _isBatteryOptimized = MutableStateFlow(false)
+  val isBatteryOptimized: StateFlow<Boolean> = _isBatteryOptimized.asStateFlow()
+
+  private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+  val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
+
+  private var searchJob: Job? = null
+
+  init {
+    restoreSavedTabs()
+    refreshSystemWarnings()
+    recoverInterruptedDownloads()
+    FeedSyncWorker.schedulePeriodic(app)
+  }
+
+  fun selectMainTab(tab: MainTab) {
+    _currentTab.value = tab
+  }
+
+  fun setTransferFilter(filter: TransferFilter) {
+    _transferFilter.value = filter
+  }
+
+  fun setTransferSort(sort: TransferSort) {
+    _transferSort.value = sort
+  }
+
+  fun refreshSystemWarnings() {
+    val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val ignoring =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+        pm.isIgnoringBatteryOptimizations(app.packageName)
+      } else true
+    _isBatteryOptimized.value = !ignoring
+  }
+
+  fun checkClipboardForLink() {
+    val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val text = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+    val looksLikeUrl =
+      text.startsWith("http://", true) ||
+        text.startsWith("https://", true) ||
+        text.startsWith("magnet:?", true) ||
+        Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$").matches(text)
+    if (looksLikeUrl && text != _dismissedClipboard.value) {
+      _clipboardLink.value = text
+    }
+  }
+
+  fun dismissClipboardPrompt() {
+    _dismissedClipboard.value = _clipboardLink.value
+    _clipboardLink.value = null
+  }
+
+  private fun recoverInterruptedDownloads() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = app.settingsStore.settingsFlow.first()
+      if (s.globalPausedAll) return@launch
+      val list = db.downloadDao().getAllOnce()
+      val active = list.filter { it.status == TransferStatus.DOWNLOADING || it.status == TransferStatus.QUEUED }
+      if (active.isNotEmpty() && canStartTransferByNetworkAndPower(s)) {
+        withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+        active.take(s.maxConcurrentDownloads).forEach { app.httpDownloadEngine.startOrResume(it, s) }
+      }
+    }
+  }
+
+  fun addLinkFromInput(rawInput: String, referer: String = "", userAgent: String = "") {
+    val trimmed = rawInput.trim()
+    if (trimmed.isBlank()) return
+    val normalized =
+      if (!trimmed.contains("://") && !TorrentParser.isMagnetUri(trimmed)) "https://$trimmed" else trimmed
+
+    _clipboardLink.value = null
+
+    if (TorrentParser.isMagnetUri(normalized)) {
+      val parsed = TorrentParser.parseMagnet(normalized)
+      if (parsed != null) {
+        viewModelScope.launch(Dispatchers.IO) {
+          val dup = db.downloadDao().getByUrl(normalized) != null
+          _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+        }
+      } else {
+        _snackbarMessages.tryEmit("Invalid magnet URI")
+      }
+      return
+    }
+
+    if (TorrentParser.isTorrentUrl(normalized)) {
+      viewModelScope.launch(Dispatchers.IO) {
+        val bytes =
+          runCatching {
+              app.okHttpClient
+                .newCall(okhttp3.Request.Builder().url(normalized).build())
+                .execute()
+                .use { it.body?.bytes() }
+            }
+            .getOrNull()
+        val parsed = bytes?.let { TorrentParser.parseTorrentBytes(it, normalized) }
+        if (parsed != null) {
+          val dup = db.downloadDao().getByUrl(normalized) != null
+          _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+        } else {
+          _snackbarMessages.tryEmit("Could not parse .torrent metadata")
+        }
+      }
+      return
+    }
+
+    // Check if video/audio media page or HLS/DASH stream
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = settings.value
+      if (app.hlsDashEngine.isHls(normalized) ||
+        app.hlsDashEngine.isDash(normalized) ||
+        app.videoExtractorEngine.isLikelyMediaPage(normalized)) {
+        _snackbarMessages.tryEmit("Inspecting media formats...")
+        val extraction = app.videoExtractorEngine.extract(normalized)
+        if (extraction.formats.isNotEmpty()) {
+          _pendingExtraction.value = PendingExtractionDialog(extraction)
+          return@launch
+        } else if (app.videoExtractorEngine.isLikelyMediaPage(normalized)) {
+          _pendingExtraction.value = PendingExtractionDialog(extraction)
+          return@launch
+        }
+      }
+
+      val kind =
+        when {
+          app.hlsDashEngine.isHls(normalized) -> TransferKind.HLS
+          app.hlsDashEngine.isDash(normalized) -> TransferKind.DASH
+          else -> TransferKind.DIRECT
+        }
+      enqueueDirectDownload(
+        title = FormatUtils.guessFileName(normalized),
+        url = normalized,
+        kind = kind,
+        referer = referer,
+        userAgent = userAgent
+      )
+    }
+  }
+
+  fun openTorrentDocument(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val bytes =
+        runCatching { app.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+      if (bytes == null) {
+        _snackbarMessages.tryEmit("Unable to read .torrent file")
+        return@launch
+      }
+      val parsed = TorrentParser.parseTorrentBytes(bytes, uri.toString())
+      if (parsed == null) {
+        _snackbarMessages.tryEmit("Invalid .torrent file")
+        return@launch
+      }
+      val dup = db.downloadDao().getAllOnce().any { it.metadataJson.contains(parsed.infoHash) }
+      _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+    }
+  }
+
+  fun dismissTorrentDialog() {
+    _pendingTorrent.value = null
+  }
+
+  fun confirmTorrentDownload(
+    torrent: com.example.engine.ParsedTorrent,
+    selectedFiles: List<TorrentFileEntry>
+  ) {
+    _pendingTorrent.value = null
+    viewModelScope.launch(Dispatchers.IO) {
+      val chosen = selectedFiles.filter { it.selected }
+      val totalSelected = chosen.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+      val filesArr = JSONArray()
+      chosen.forEach { f ->
+        filesArr.put(JSONObject().apply { put("path", f.path); put("size", f.sizeBytes); put("priority", f.priority) })
+      }
+      val meta =
+        JSONObject()
+          .apply {
+            put("infoHash", torrent.infoHash)
+            put("trackers", JSONArray(torrent.trackers))
+            put("files", filesArr)
+          }
+          .toString()
+
+      val s = settings.value
+      val rdToken = SecureCrypto.decrypt(s.realDebridTokenEnc)
+      val entity =
+        DownloadEntity(
+          id = UUID.randomUUID().toString(),
+          title = torrent.name,
+          url = torrent.rawUriOrPath,
+          mimeType = "application/x-bittorrent",
+          kind = TransferKind.TORRENT,
+          status = if (rdToken.isNotBlank()) TransferStatus.INITIALIZING else TransferStatus.QUEUED,
+          totalBytes = if (totalSelected > 0) totalSelected else torrent.totalBytes,
+          metadataJson = meta,
+          errorMessage =
+            if (rdToken.isNotBlank()) ""
+            else "Metadata parsed (${chosen.size} files, ${torrent.trackers.size} trackers). Connect Debrid in Settings for cloud cache retrieval."
+        )
+      db.downloadDao().upsert(entity)
+
+      if (rdToken.isNotBlank() && torrent.isMagnet) {
+        val res = app.debridClient.submitMagnetToRealDebrid(s.realDebridTokenEnc, torrent.rawUriOrPath)
+        res.onSuccess { rdId ->
+          db.downloadDao().upsert(entity.copy(status = TransferStatus.DOWNLOADING, errorMessage = "Debrid job #$rdId queued"))
+        }.onFailure { err ->
+          db.downloadDao().upsert(entity.copy(status = TransferStatus.ERROR, errorMessage = err.message ?: "Debrid error"))
+        }
+      }
+    }
+  }
+
+  fun dismissExtractionDialog() {
+    _pendingExtraction.value = null
+  }
+
+  fun startExtractedFormat(
+    title: String,
+    pageUrl: String,
+    format: com.example.engine.ExtractedMediaFormat
+  ) {
+    _pendingExtraction.value = null
+    val ext =
+      when {
+        format.isStream -> ".ts"
+        format.isAudioOnly -> ".mp3"
+        else -> ".mp4"
+      }
+    val safeTitle = FormatUtils.sanitizeFileName(title).let { if (it.contains('.')) it else "$it$ext" }
+    val kind =
+      when {
+        format.url.contains(".m3u8", true) -> TransferKind.HLS
+        format.url.contains(".mpd", true) -> TransferKind.DASH
+        format.isAudioOnly -> TransferKind.AUDIO
+        else -> TransferKind.VIDEO
+      }
+    enqueueDirectDownload(
+      title = safeTitle,
+      url = format.url,
+      kind = kind,
+      sourcePageUrl = pageUrl,
+      referer = pageUrl
+    )
+  }
+
+  fun enqueueDirectDownload(
+    title: String,
+    url: String,
+    kind: TransferKind = TransferKind.DIRECT,
+    sourcePageUrl: String = "",
+    referer: String = "",
+    userAgent: String = "",
+    mimeType: String = "application/octet-stream"
+  ) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = settings.value
+      val id = UUID.randomUUID().toString()
+      val entity =
+        DownloadEntity(
+          id = id,
+          title = FormatUtils.sanitizeFileName(title),
+          url = url,
+          sourcePageUrl = sourcePageUrl,
+          referer = referer,
+          userAgent = userAgent,
+          mimeType = mimeType,
+          kind = kind,
+          status = TransferStatus.QUEUED,
+          partsCount = s.partsCount
+        )
+      db.downloadDao().upsert(entity)
+      if (!canStartTransferByNetworkAndPower(s)) {
+        db.downloadDao().updateStatus(id, TransferStatus.PAUSED, byRule = true, reason = "Waiting for network/power rule")
+        _snackbarMessages.tryEmit("Queued (paused by network/power rule)")
+        return@launch
+      }
+      withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+      app.httpDownloadEngine.startOrResume(entity, s)
+      _snackbarMessages.tryEmit("Added: ${entity.title}")
+    }
+  }
+
+  fun togglePauseResume(item: DownloadEntity) {
+    val s = settings.value
+    if (item.status.isActive) {
+      // Optimistic immediate UI update
+      viewModelScope.launch(Dispatchers.IO) { db.downloadDao().updateStatus(item.id, TransferStatus.PAUSED) }
+      app.httpDownloadEngine.pause(item.id)
+    } else {
+      viewModelScope.launch(Dispatchers.IO) {
+        db.downloadDao().updateStatus(item.id, TransferStatus.QUEUED)
+        withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+        app.httpDownloadEngine.startOrResume(item, s)
+      }
+    }
+  }
+
+  fun pauseAll() {
+    viewModelScope.launch(Dispatchers.IO) {
+      app.settingsStore.update { it.copy(globalPausedAll = true) }
+      app.httpDownloadEngine.pauseAll()
+    }
+  }
+
+  fun resumeAll() {
+    viewModelScope.launch(Dispatchers.IO) {
+      app.settingsStore.update { it.copy(globalPausedAll = false) }
+      val s = settings.value
+      withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+      app.httpDownloadEngine.resumeAll(s)
+    }
+  }
+
+  fun restartTransfer(item: DownloadEntity) {
+    DownloadForegroundService.ensureStarted(app)
+    app.httpDownloadEngine.restart(item, settings.value)
+  }
+
+  fun removeTransfer(item: DownloadEntity, deleteFile: Boolean) {
+    app.httpDownloadEngine.cancelAndRemove(item, deleteFile)
+  }
+
+  fun renameTransferFile(item: DownloadEntity, newName: String) {
+    val sanitized = FormatUtils.sanitizeFileName(newName)
+    viewModelScope.launch(Dispatchers.IO) {
+      var updatedPath = item.filePath
+      if (item.filePath.isNotBlank()) {
+        val oldFile = File(item.filePath)
+        if (oldFile.exists()) {
+          val dest = File(oldFile.parentFile, sanitized)
+          if (oldFile.renameTo(dest)) updatedPath = dest.absolutePath
+        }
+      }
+      db.downloadDao().upsert(item.copy(title = sanitized, filePath = updatedPath))
+    }
+  }
+
+  fun refreshDownloadLink(item: DownloadEntity, newUrl: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val probe = app.httpDownloadEngine.probeUrl(newUrl, item.referer, item.userAgent)
+      if (!probe.isAccessible) {
+        _snackbarMessages.tryEmit("Replacement link unreachable: ${probe.errorMessage}")
+        return@launch
+      }
+      val sameIdentity =
+        (item.totalBytes > 0 && probe.totalBytes == item.totalBytes) ||
+          (item.eTag.isNotBlank() && item.eTag == probe.eTag)
+      if (sameIdentity || item.downloadedBytes == 0L) {
+        val updated =
+          item.copy(
+            url = probe.finalUrl,
+            eTag = probe.eTag,
+            lastModified = probe.lastModified,
+            supportsRange = probe.supportsRange,
+            status = TransferStatus.QUEUED,
+            errorMessage = ""
+          )
+        db.downloadDao().upsert(updated)
+        withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+        app.httpDownloadEngine.startOrResume(updated, settings.value)
+      } else {
+        _pendingRelink.value =
+          PendingRelinkDialog(
+            downloadId = item.id,
+            oldTitle = item.title,
+            newUrl = probe.finalUrl,
+            newSize = probe.totalBytes,
+            oldSize = item.totalBytes,
+            identityMatches = false
+          )
+      }
+    }
+  }
+
+  fun confirmRelink(keepProgress: Boolean) {
+    val dlg = _pendingRelink.value ?: return
+    _pendingRelink.value = null
+    viewModelScope.launch(Dispatchers.IO) {
+      val item = db.downloadDao().getById(dlg.downloadId) ?: return@launch
+      if (keepProgress) {
+        val updated = item.copy(url = dlg.newUrl, status = TransferStatus.QUEUED, errorMessage = "")
+        db.downloadDao().upsert(updated)
+        withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+        app.httpDownloadEngine.startOrResume(updated, settings.value)
+      } else {
+        app.httpDownloadEngine.restart(item.copy(url = dlg.newUrl), settings.value)
+      }
+    }
+  }
+
+  fun dismissRelinkDialog() {
+    _pendingRelink.value = null
+  }
+
+  fun openDownloadedFile(item: DownloadEntity): Intent? {
+    val file = File(item.filePath)
+    if (!file.exists()) {
+      _snackbarMessages.tryEmit("File not found on disk")
+      return null
+    }
+    val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+    return Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(uri, item.mimeType.ifBlank { "*/*" })
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+  }
+
+  fun shareDownloadedFile(item: DownloadEntity): Intent? {
+    val file = File(item.filePath)
+    if (!file.exists()) {
+      _snackbarMessages.tryEmit("File not found on disk")
+      return null
+    }
+    val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+    return Intent(Intent.ACTION_SEND).apply {
+      type = item.mimeType.ifBlank { "*/*" }
+      putExtra(Intent.EXTRA_STREAM, uri)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+  }
+
+  fun copyToClipboard(label: String, value: String) {
+    val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, value))
+    _snackbarMessages.tryEmit("Copied to clipboard")
+  }
+
+  // --- Search ---
+
+  fun updateSearchQuery(query: String) {
+    _searchState.update { it.copy(query = query) }
+  }
+
+  fun selectSearchCategory(cat: String) {
+    _searchState.update { it.copy(selectedCategory = cat) }
+    if (_searchState.value.query.isNotBlank()) runSearch()
+  }
+
+  fun updateSearchSort(sortBy: String, minSeeders: Int) {
+    _searchState.update { it.copy(sortBy = sortBy, minSeeders = minSeeders) }
+  }
+
+  fun runSearch(customQuery: String? = null) {
+    val q = (customQuery ?: _searchState.value.query).trim()
+    if (q.isBlank()) return
+    searchJob?.cancel()
+    _searchState.update { it.copy(query = q, isSearching = true, results = emptyList()) }
+    searchJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        db.recentSearchDao().upsert(RecentSearchEntity(query = q, category = _searchState.value.selectedCategory))
+        val results =
+          app.searchEngine.searchParallel(q, _searchState.value.selectedCategory) { statuses ->
+            _searchState.update { it.copy(providerStatuses = statuses) }
+          }
+        _searchState.update { it.copy(isSearching = false, results = results) }
+      }
+  }
+
+  fun clearRecentSearches() {
+    viewModelScope.launch(Dispatchers.IO) { db.recentSearchDao().clearAll() }
+  }
+
+  fun addSearchResult(item: SearchResultItem) {
+    addLinkFromInput(item.downloadUrl)
+    _currentTab.value = MainTab.TRANSFERS
+  }
+
+  // --- Browser Tab Management ---
+
+  private fun restoreSavedTabs() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = app.settingsStore.settingsFlow.first()
+      if (!s.rememberTabsOnExit) return@launch
+      val saved = db.browserTabDao().getSavedNormalTabs()
+      if (saved.isNotEmpty()) {
+        val mapped =
+          saved.map {
+            BrowserTabState(id = it.id, title = it.title, url = it.url, isIncognito = false)
+          }
+        val active = saved.firstOrNull { it.isActive }?.id ?: mapped.first().id
+        _browserTabs.value = mapped
+        _activeBrowserTabId.value = active
+      }
+    }
+  }
+
+  fun persistNormalTabs() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val activeId = _activeBrowserTabId.value
+      val normal =
+        _browserTabs.value
+          .filter { !it.isIncognito }
+          .mapIndexed { idx, t ->
+            BrowserTabEntity(
+              id = t.id,
+              title = t.title,
+              url = t.url,
+              sortOrder = idx,
+              isIncognito = false,
+              isActive = t.id == activeId
+            )
+          }
+      db.browserTabDao().clearAll()
+      if (normal.isNotEmpty()) db.browserTabDao().saveTabs(normal)
+    }
+  }
+
+  fun newBrowserTab(url: String = "", incognito: Boolean = false) {
+    val tab =
+      BrowserTabState(
+        id = UUID.randomUUID().toString(),
+        title = if (incognito) "Private Tab" else "New Tab",
+        url = url,
+        isIncognito = incognito,
+        desktopMode = settings.value.desktopModeDefault
+      )
+    _browserTabs.update { it + tab }
+    _activeBrowserTabId.value = tab.id
+    if (!incognito) persistNormalTabs()
+  }
+
+  fun switchBrowserTab(tabId: String) {
+    if (_browserTabs.value.any { it.id == tabId }) {
+      _activeBrowserTabId.value = tabId
+      persistNormalTabs()
+    }
+  }
+
+  fun closeBrowserTab(tabId: String) {
+    val list = _browserTabs.value
+    val idx = list.indexOfFirst { it.id == tabId }
+    if (idx == -1) return
+    webViewPool.remove(tabId)?.destroy()
+    val remaining = list.filterNot { it.id == tabId }
+    if (remaining.isEmpty()) {
+      val fresh = BrowserTabState(id = UUID.randomUUID().toString())
+      _browserTabs.value = listOf(fresh)
+      _activeBrowserTabId.value = fresh.id
+    } else {
+      _browserTabs.value = remaining
+      if (_activeBrowserTabId.value == tabId) {
+        val nextIdx = (idx - 1).coerceAtLeast(0).coerceAtMost(remaining.lastIndex)
+        _activeBrowserTabId.value = remaining[nextIdx].id
+      }
+    }
+    persistNormalTabs()
+  }
+
+  fun closeOtherTabs(keepTabId: String) {
+    val kept = _browserTabs.value.firstOrNull { it.id == keepTabId } ?: return
+    _browserTabs.value.filter { it.id != keepTabId }.forEach { webViewPool.remove(it.id)?.destroy() }
+    _browserTabs.value = listOf(kept)
+    _activeBrowserTabId.value = kept.id
+    persistNormalTabs()
+  }
+
+  fun closeAllTabs() {
+    _browserTabs.value.forEach { webViewPool.remove(it.id)?.destroy() }
+    val fresh = BrowserTabState(id = UUID.randomUUID().toString())
+    _browserTabs.value = listOf(fresh)
+    _activeBrowserTabId.value = fresh.id
+    persistNormalTabs()
+  }
+
+  fun reorderBrowserTabs(fromIndex: Int, toIndex: Int) {
+    _browserTabs.update { list ->
+      if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return@update list
+      val mutable = list.toMutableList()
+      val moved = mutable.removeAt(fromIndex)
+      mutable.add(toIndex, moved)
+      mutable
+    }
+    persistNormalTabs()
+  }
+
+  fun updateTabState(tabId: String, transform: (BrowserTabState) -> BrowserTabState) {
+    _browserTabs.update { list -> list.map { if (it.id == tabId) transform(it) else it } }
+  }
+
+  fun recoverCrashedTabWebView(tabId: String, didCrash: Boolean) {
+    viewModelScope.launch(Dispatchers.Main) {
+      webViewPool.remove(tabId)?.let { dead ->
+        runCatching {
+          (dead.parent as? android.view.ViewGroup)?.removeView(dead)
+          dead.destroy()
+        }
+      }
+      _browserTabs.update { list ->
+        list.map { tab ->
+          if (tab.id != tabId) tab
+          else tab.copy(
+            isLoading = tab.url.isNotBlank(),
+            renderGeneration = tab.renderGeneration + 1,
+            softwareLayerFallback = tab.softwareLayerFallback || didCrash
+          )
+        }
+      }
+    }
+  }
+
+  fun recordDetectedMedia(tabId: String, candidate: DetectedMediaItem) {
+    _browserTabs.update { list ->
+      list.map { tab ->
+        if (tab.id != tabId) tab
+        else {
+          val exists = tab.detectedMedia.any { it.url == candidate.url }
+          if (exists) tab else tab.copy(detectedMedia = listOf(candidate) + tab.detectedMedia.take(24))
+        }
+      }
+    }
+  }
+
+  fun inspectTabMediaDownloads(tabId: String) {
+    val tab = _browserTabs.value.firstOrNull { it.id == tabId } ?: return
+    if (tab.url.isBlank() || tab.url.startsWith("about:")) return
+    viewModelScope.launch(Dispatchers.IO) {
+      _isScanningBrowserMedia.value = true
+      try {
+        // 1. Expand any sniffed HLS / DASH master manifests into individual quality variants (1080p, 720p, etc.)
+        val existingStreams = tab.detectedMedia.filter { it.isStream }.toList()
+        existingStreams.forEach { stream ->
+          val headers =
+            buildMap {
+              if (stream.referer.isNotBlank()) put("Referer", stream.referer)
+              if (stream.userAgent.isNotBlank()) put("User-Agent", stream.userAgent)
+            }
+          val variants =
+            when {
+              app.hlsDashEngine.isHls(stream.url) -> app.hlsDashEngine.inspectHlsVariants(stream.url, headers)
+              app.hlsDashEngine.isDash(stream.url) -> app.hlsDashEngine.inspectDashVariants(stream.url, headers)
+              else -> emptyList()
+            }
+          variants.forEach { v ->
+            val qLabel = v.resolution.ifBlank { if (v.isAudioOnly) "Audio" else stream.qualityHint }
+            recordDetectedMedia(
+              tabId = tabId,
+              candidate =
+                DetectedMediaItem(
+                  url = v.url,
+                  title = stream.title.ifBlank { tab.title },
+                  mimeType = v.mimeType,
+                  extension = if (v.isAudioOnly) "m4a" else "mp4",
+                  sizeBytes = stream.sizeBytes,
+                  qualityHint = qLabel,
+                  referer = tab.url,
+                  userAgent = stream.userAgent,
+                  isAudio = v.isAudioOnly,
+                  isStream = true
+                )
+            )
+          }
+        }
+
+        // 2. Inspect page HTML / OpenGraph / <video> tags for any additional un-sniffed qualities
+        val extraction = app.videoExtractorEngine.extract(tab.url)
+        extraction.formats.forEach { f ->
+          val ext =
+            when {
+              f.isStream -> "m3u8"
+              f.isAudioOnly -> "mp3"
+              f.mimeType.contains("webm", true) -> "webm"
+              else -> "mp4"
+            }
+          recordDetectedMedia(
+            tabId = tabId,
+            candidate =
+              DetectedMediaItem(
+                url = f.url,
+                title = extraction.title.ifBlank { tab.title },
+                mimeType = f.mimeType,
+                extension = ext,
+                sizeBytes = f.estimatedBytes,
+                qualityHint = f.quality,
+                referer = tab.url,
+                userAgent = com.example.engine.VideoExtractorEngine.DEFAULT_UA,
+                isAudio = f.isAudioOnly,
+                isStream = f.isStream
+              )
+          )
+        }
+      } catch (_: Throwable) {
+        // Ignore transient network errors when inspecting page
+      } finally {
+        _isScanningBrowserMedia.value = false
+      }
+    }
+  }
+
+  fun recordPageResource(tabId: String, resourceUrl: String) {
+    _browserTabs.update { list ->
+      list.map { tab ->
+        if (tab.id != tabId || tab.pageResources.contains(resourceUrl) || tab.pageResources.size >= 80) tab
+        else tab.copy(pageResources = tab.pageResources + resourceUrl)
+      }
+    }
+  }
+
+  fun recordHistoryIfAllowed(tab: BrowserTabState, title: String, url: String) {
+    if (tab.isIncognito || url.isBlank() || url.startsWith("about:")) return
+    viewModelScope.launch(Dispatchers.IO) {
+      db.historyDao().insert(HistoryEntity(title = title.ifBlank { url }, url = url))
+      persistNormalTabs()
+    }
+  }
+
+  fun toggleBookmark(title: String, url: String) {
+    if (url.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      if (db.bookmarkDao().isBookmarked(url)) {
+        db.bookmarkDao().deleteByUrl(url)
+        _snackbarMessages.tryEmit("Bookmark removed")
+      } else {
+        db.bookmarkDao().upsert(BookmarkEntity(title = title.ifBlank { url }, url = url))
+        _snackbarMessages.tryEmit("Bookmarked")
+      }
+    }
+  }
+
+  fun removeBookmark(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) { db.bookmarkDao().deleteById(id) }
+  }
+
+  fun deleteHistoryItem(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) { db.historyDao().deleteById(id) }
+  }
+
+  fun clearHistory() {
+    viewModelScope.launch(Dispatchers.IO) { db.historyDao().clearAll() }
+  }
+
+  fun toggleSiteAdBlock(host: String) {
+    if (host.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val current = db.siteRuleDao().getForHost(host) ?: SiteRuleEntity(host = host)
+      val next = current.copy(adBlockDisabled = !current.adBlockDisabled, updatedAt = System.currentTimeMillis())
+      db.siteRuleDao().upsert(next)
+      app.adBlockEngine.updateSiteRuleInCache(next)
+      _snackbarMessages.tryEmit(if (next.adBlockDisabled) "Adblocker disabled on $host" else "Adblocker enabled on $host")
+    }
+  }
+
+  fun addCustomHideSelector(host: String, selector: String) {
+    if (host.isBlank() || selector.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val current = db.siteRuleDao().getForHost(host) ?: SiteRuleEntity(host = host)
+      val combined =
+        (current.customHideSelectors.split('\n') + selector)
+          .map { it.trim() }
+          .filter { it.isNotBlank() }
+          .distinct()
+          .joinToString("\n")
+      val next = current.copy(customHideSelectors = combined, updatedAt = System.currentTimeMillis())
+      db.siteRuleDao().upsert(next)
+      app.adBlockEngine.updateSiteRuleInCache(next)
+    }
+  }
+
+  fun saveCredential(host: String, username: String, passwordPlain: String) {
+    if (host.isBlank() || username.isBlank() || passwordPlain.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val enc = SecureCrypto.encrypt(passwordPlain)
+      db.savedCredentialDao().upsert(SavedCredentialEntity(host = host, username = username, encryptedPassword = enc))
+      _snackbarMessages.tryEmit("Credential encrypted & saved")
+    }
+  }
+
+  fun deleteCredential(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) { db.savedCredentialDao().deleteById(id) }
+  }
+
+  // --- Settings, Filter Lists, Sources, Feeds, Subtitles, Debrid, Backup ---
+
+  fun updateSettings(transform: (UdmSettings) -> UdmSettings) {
+    viewModelScope.launch(Dispatchers.IO) { app.settingsStore.update(transform) }
+  }
+
+  fun toggleFilterList(list: FilterListEntity) {
+    viewModelScope.launch(Dispatchers.IO) {
+      db.filterListDao().upsert(list.copy(enabled = !list.enabled))
+    }
+  }
+
+  fun updateFilterListNow(list: FilterListEntity) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val res = app.adBlockEngine.updateFilterList(list)
+      res.onSuccess { _snackbarMessages.tryEmit("${it.name} updated (${it.ruleCount} rules)") }
+        .onFailure { _snackbarMessages.tryEmit("${list.name}: ${it.message}") }
+    }
+  }
+
+  fun toggleSearchSource(src: SearchSourceEntity) {
+    viewModelScope.launch(Dispatchers.IO) { db.searchSourceDao().upsert(src.copy(enabled = !src.enabled)) }
+  }
+
+  fun addCustomTorznabSource(name: String, endpoint: String) {
+    if (name.isBlank() || endpoint.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      db.searchSourceDao().upsert(
+        SearchSourceEntity(
+          id = "custom_${System.currentTimeMillis()}",
+          name = name.trim(),
+          categorySupport = "All",
+          endpointUrl = endpoint.trim(),
+          kind = "TORZNAB",
+          enabled = true,
+          isBuiltIn = false
+        )
+      )
+    }
+  }
+
+  fun addFeed(title: String, url: String, regex: String) {
+    if (url.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val id = db.feedDao().upsert(FeedEntity(title = title.ifBlank { url }, url = url.trim(), matchRegex = regex.trim()))
+      val inserted = db.feedDao().getEnabled().firstOrNull { it.id == id }
+      if (inserted != null) app.feedAndSubtitleEngine.refreshFeed(inserted)
+    }
+  }
+
+  fun refreshAllFeedsNow() {
+    viewModelScope.launch(Dispatchers.IO) {
+      var totalNew = 0
+      db.feedDao().getEnabled().forEach { feed ->
+        val matched = app.feedAndSubtitleEngine.refreshFeed(feed)
+        totalNew += matched.size
+        matched.forEach { item ->
+          enqueueDirectDownload(item.title, item.link)
+          db.feedItemDao().markDownloaded(item.guid)
+        }
+      }
+      _snackbarMessages.tryEmit("Feeds checked ($totalNew new matches)")
+    }
+  }
+
+  fun deleteFeed(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) { db.feedDao().deleteById(id) }
+  }
+
+  fun addWatch(title: String, pageUrl: String) {
+    if (pageUrl.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      db.watchDao().upsert(WatchEntity(title = title.ifBlank { pageUrl }, pageUrl = pageUrl.trim()))
+    }
+  }
+
+  fun deleteWatch(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) { db.watchDao().deleteById(id) }
+  }
+
+  fun searchSubtitles(query: String) {
+    _subtitleDialog.value = SubtitleDialogState(isLoading = true, query = query)
+    viewModelScope.launch(Dispatchers.IO) {
+      val lang = settings.value.subtitleLanguage
+      val res = app.feedAndSubtitleEngine.searchSubtitles(query, lang)
+      _subtitleDialog.value =
+        SubtitleDialogState(
+          isLoading = false,
+          query = query,
+          results = res,
+          error = if (res.isEmpty()) "No subtitles found for \"$query\"" else null
+        )
+    }
+  }
+
+  fun downloadSubtitle(sub: SubtitleSearchResult) {
+    enqueueDirectDownload("${sub.title}.${sub.format}", sub.downloadUrl, TransferKind.DIRECT)
+  }
+
+  fun saveDebridToken(provider: String, rawToken: String) {
+    val enc = SecureCrypto.encrypt(rawToken.trim())
+    viewModelScope.launch(Dispatchers.IO) {
+      app.settingsStore.update { s ->
+        when (provider) {
+          "Real-Debrid" -> s.copy(realDebridTokenEnc = enc)
+          "TorBox" -> s.copy(torBoxTokenEnc = enc)
+          "AllDebrid" -> s.copy(allDebridTokenEnc = enc)
+          else -> s
+        }
+      }
+      verifyDebridAccounts()
+    }
+  }
+
+  fun verifyDebridAccounts() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = settings.value
+      _debridStatuses.value =
+        listOf(
+          app.debridClient.verifyRealDebrid(s.realDebridTokenEnc),
+          app.debridClient.verifyTorBox(s.torBoxTokenEnc)
+        )
+    }
+  }
+
+  fun exportBackupToUri(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        val json = app.backupManager.exportSafeBackupJson()
+        app.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+        _snackbarMessages.tryEmit("Backup exported safely (credentials excluded)")
+      }.onFailure {
+        _snackbarMessages.tryEmit("Backup failed: ${it.message}")
+      }
+    }
+  }
+
+  fun restoreBackupFromUri(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        val raw = app.contentResolver.openInputStream(uri)?.bufferedReader()?.readText().orEmpty()
+        app.backupManager.restoreBackupJson(raw)
+          .onSuccess { _snackbarMessages.tryEmit(it) }
+          .onFailure { _snackbarMessages.tryEmit("Restore error: ${it.message}") }
+      }.onFailure {
+        _snackbarMessages.tryEmit("Could not read backup file")
+      }
+    }
+  }
+
+  private fun canStartTransferByNetworkAndPower(s: UdmSettings): Boolean {
+    if (s.wifiOnly) {
+      val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+      if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) return false
+    }
+    val bm = app.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+    if (bm != null) {
+      val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+      if (level in 1 until s.pauseBelowBatteryPercent) return false
+      if (s.chargingOnly && !bm.isCharging) return false
+    }
+    return true
+  }
+
+  fun resolveSearchEngineUrl(input: String, s: UdmSettings): String {
+    val trimmed = input.trim()
+    if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return trimmed
+    if (!trimmed.contains(' ') && trimmed.contains('.')) {
+      return if (s.httpsFirst) "https://$trimmed" else "http://$trimmed"
+    }
+    val q = Uri.encode(trimmed)
+    return when (s.searchEngine) {
+      "Google" -> "https://www.google.com/search?q=$q"
+      "Startpage" -> "https://www.startpage.com/do/search?q=$q"
+      "SearXNG" ->
+        if (s.customSearchTemplate.isNotBlank()) s.customSearchTemplate.replace("{query}", q)
+        else "https://searx.be/search?q=$q"
+      else -> "https://duckduckgo.com/?q=$q"
+    }
+  }
+
+  override fun onCleared() {
+    webViewPool.values.forEach { it.destroy() }
+    webViewPool.clear()
+    super.onCleared()
+  }
+}
