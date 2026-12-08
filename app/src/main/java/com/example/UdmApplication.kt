@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.webkit.CookieManager
 import com.example.data.SettingsDataStore
 import com.example.data.UdmDatabase
 import com.example.engine.AdBlockEngine
@@ -14,12 +15,16 @@ import com.example.engine.HlsDashEngine
 import com.example.engine.HttpDownloadEngine
 import com.example.engine.SearchEngine
 import com.example.engine.VideoExtractorEngine
+import com.example.service.FeedSyncWorker
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 
 class UdmApplication : Application() {
@@ -66,8 +71,40 @@ class UdmApplication : Application() {
 
     database = UdmDatabase.getInstance(this)
     settingsStore = SettingsDataStore(this)
+
+    val webViewCookieJar =
+      object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+          runCatching {
+            val cm = CookieManager.getInstance()
+            cookies.forEach { cookie ->
+              if (cookie.hostOnly || cookie.domain.equals(url.host, true) || url.host.endsWith(".${cookie.domain}")) {
+                cm.setCookie(url.toString(), cookie.toString())
+              }
+            }
+          }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+          runCatching {
+            val raw = CookieManager.getInstance().getCookie(url.toString()).orEmpty()
+            if (raw.isBlank()) return emptyList()
+            raw.split(';').mapNotNull { pair ->
+              val eq = pair.indexOf('=')
+              if (eq <= 0) null
+              else {
+                val name = pair.substring(0, eq).trim()
+                val value = pair.substring(eq + 1).trim()
+                if (name.isEmpty()) null
+                else Cookie.Builder().name(name).value(value).domain(url.host).build()
+              }
+            }
+          }.getOrDefault(emptyList())
+      }
+
     okHttpClient =
       OkHttpClient.Builder()
+        .cookieJar(webViewCookieJar)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -76,10 +113,16 @@ class UdmApplication : Application() {
 
     hlsDashEngine = HlsDashEngine(okHttpClient)
     httpDownloadEngine =
-      HttpDownloadEngine(this, okHttpClient, database.downloadDao(), hlsDashEngine)
+      HttpDownloadEngine(this, okHttpClient, database.downloadDao(), hlsDashEngine, database.statsDao())
     videoExtractorEngine = VideoExtractorEngine(okHttpClient, hlsDashEngine)
     adBlockEngine =
-      AdBlockEngine(okHttpClient, database.filterListDao(), database.siteRuleDao())
+      AdBlockEngine(
+        client = okHttpClient,
+        filterListDao = database.filterListDao(),
+        siteRuleDao = database.siteRuleDao(),
+        blockedPopupDao = database.blockedPopupDao(),
+        filterCacheDir = File(filesDir, "filter_cache")
+      )
     searchEngine = SearchEngine(okHttpClient, database.searchSourceDao())
     feedAndSubtitleEngine =
       FeedAndSubtitleEngine(okHttpClient, database.feedDao(), database.feedItemDao())
@@ -95,6 +138,7 @@ class UdmApplication : Application() {
     appScope.launch {
       adBlockEngine.ensureDefaultFilterLists()
       searchEngine.ensureDefaultSources()
+      FeedSyncWorker.schedulePeriodic(this@UdmApplication)
       database.siteRuleDao().observeAll().collect { rules ->
         rules.forEach { adBlockEngine.updateSiteRuleInCache(it) }
       }

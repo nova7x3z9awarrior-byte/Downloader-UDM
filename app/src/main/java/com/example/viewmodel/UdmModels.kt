@@ -1,5 +1,6 @@
 package com.example.viewmodel
 
+import com.example.data.TransferKind
 import com.example.data.TransferStatus
 import com.example.engine.DetectedMediaItem
 import com.example.engine.ExtractionResult
@@ -12,7 +13,9 @@ enum class MainTab(val route: String, val label: String) {
   TRANSFERS("transfers", "Transfers"),
   SEARCH("search", "Search"),
   BROWSER("browser", "Browser"),
-  SETTINGS("settings", "Settings")
+  SETTINGS("settings", "Settings"),
+  FEEDS("feeds", "Feeds"),
+  ASSISTANT("assistant", "Assistant")
 }
 
 enum class TransferFilter(val label: String) {
@@ -57,6 +60,24 @@ data class SearchUiState(
   val providerStatuses: List<ProviderStatusSnapshot> = emptyList(),
   val sortBy: String = "Seeders", // Seeders, Size, Title
   val minSeeders: Int = 0
+)
+
+data class PendingPopupPrompt(
+  val tabId: String,
+  val sourceHost: String,
+  val targetUrl: String
+)
+
+data class PendingDownloadConfirm(
+  val url: String,
+  val title: String,
+  val sourcePageUrl: String = "",
+  val referer: String = "",
+  val userAgent: String = "",
+  val mimeType: String = "application/octet-stream",
+  val kind: TransferKind = TransferKind.DIRECT,
+  val estimatedBytes: Long = -1L,
+  val isStream: Boolean = false
 )
 
 data class PendingTorrentDialog(

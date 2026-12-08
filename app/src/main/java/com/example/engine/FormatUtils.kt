@@ -37,6 +37,17 @@ object FormatUtils {
     return "${hours}h ${remMins}m"
   }
 
+  fun relativeTime(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (timestampMs <= 0L) return "never"
+    val diffSec = ((nowMs - timestampMs).coerceAtLeast(0L)) / 1000L
+    return when {
+      diffSec < 60L -> "just now"
+      diffSec < 3600L -> "${diffSec / 60L} min ago"
+      diffSec < 86_400L -> "${diffSec / 3600L} h ago"
+      else -> "${diffSec / 86_400L} d ago"
+    }
+  }
+
   fun sanitizeFileName(raw: String): String {
     val cleaned = raw.trim().replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1F]"), "_")
     return cleaned.ifBlank { "udm_download_${System.currentTimeMillis()}" }.take(180)

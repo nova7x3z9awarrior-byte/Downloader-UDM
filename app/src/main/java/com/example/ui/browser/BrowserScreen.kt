@@ -6,9 +6,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Message
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.JavascriptInterface
@@ -69,6 +72,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -84,6 +89,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -108,9 +114,13 @@ import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.theme.LocalUdmColors
 import com.example.ui.theme.SpaceMonoFontFamily
 import com.example.viewmodel.MainTab
+import com.example.viewmodel.PendingDownloadConfirm
 import com.example.viewmodel.UdmViewModel
 import java.io.ByteArrayInputStream
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.delay
+import org.json.JSONObject
 
 @Composable
 fun BrowserScreen(
@@ -134,7 +144,7 @@ fun BrowserScreen(
   val tabs by viewModel.browserTabs.collectAsStateWithLifecycle()
   val activeTabId by viewModel.activeBrowserTabId.collectAsStateWithLifecycle()
   val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
-  var pullProgress by remember(activeTab.id) { mutableFloatStateOf(0f) }
+  val pullProgressState = remember(activeTab.id) { mutableFloatStateOf(0f) }
   var isPullRefreshing by remember(activeTab.id) { mutableStateOf(false) }
   val settings by viewModel.settings.collectAsStateWithLifecycle()
   val bookmarks by viewModel.bookmarks.collectAsStateWithLifecycle()
@@ -143,16 +153,47 @@ fun BrowserScreen(
   val siteRules by viewModel.siteRules.collectAsStateWithLifecycle()
   val adBlockStats by viewModel.adBlockStats.collectAsStateWithLifecycle()
   val isScanningMedia by viewModel.isScanningBrowserMedia.collectAsStateWithLifecycle()
+  val pendingPopupPrompt by viewModel.pendingPopupPrompt.collectAsStateWithLifecycle()
+  val pendingDownloadConfirm by viewModel.pendingDownloadConfirm.collectAsStateWithLifecycle()
 
   val currentHost = remember(activeTab.url) { runCatching { Uri.parse(activeTab.url).host.orEmpty() }.getOrDefault("") }
   val siteAdBlockDisabled = remember(siteRules, currentHost) {
     siteRules.firstOrNull { it.host.equals(currentHost, ignoreCase = true) }?.adBlockDisabled == true
   }
+  val effectivePopupPolicy =
+    remember(siteRules, currentHost, settings.popupPolicy) {
+      app.adBlockEngine.getPopupPolicyForHost(currentHost, settings.popupPolicy)
+    }
+  val frequentSites =
+    remember(history, settings.startPageShowFrequent) {
+      if (!settings.startPageShowFrequent) emptyList()
+      else {
+        history
+          .asSequence()
+          .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+          .groupBy { h ->
+            runCatching { Uri.parse(h.url).host.orEmpty().removePrefix("www.") }.getOrDefault("").lowercase()
+          }
+          .filterKeys { it.isNotBlank() }
+          .entries
+          .sortedByDescending { it.value.size }
+          .take(6)
+          .map { (host, items) ->
+            val latest = items.maxByOrNull { it.visitedAt } ?: items.first()
+            Triple(host, latest.title.ifBlank { host }, latest.url)
+          }
+      }
+    }
 
-  LaunchedEffect(activeTab.isLoading, isPullRefreshing) {
-    if (isPullRefreshing && !activeTab.isLoading) {
-      delay(220)
-      isPullRefreshing = false
+  LaunchedEffect(activeTab.id, activeTab.isLoading, isPullRefreshing) {
+    if (isPullRefreshing) {
+      if (!activeTab.isLoading) {
+        delay(350)
+        isPullRefreshing = false
+      } else {
+        delay(12_000)
+        isPullRefreshing = false
+      }
     }
   }
 
@@ -205,6 +246,7 @@ fun BrowserScreen(
       showLeftTabDrawer -> {
         if (isTabReordering) isTabReordering = false else showLeftTabDrawer = false
       }
+      pendingDownloadConfirm != null -> viewModel.dismissDownloadConfirm()
       showDetectedDownloadsDialog -> showDetectedDownloadsDialog = false
       showBookmarksDialog -> showBookmarksDialog = false
       showHistoryDialog -> showHistoryDialog = false
@@ -482,7 +524,9 @@ fun BrowserScreen(
       // Main Browser Viewport: Start/Bookmarks Page OR Live Pooled Android WebView
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         if (activeTab.url.isBlank()) {
-          if (bookmarks.isEmpty()) {
+          val showFrequent = settings.startPageShowFrequent && frequentSites.isNotEmpty()
+          val showBookmarks = settings.startPageShowBookmarks && bookmarks.isNotEmpty()
+          if (!showFrequent && !showBookmarks) {
             // Exact Screenshot 1 Empty State
             Column(
               modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
@@ -523,30 +567,95 @@ fun BrowserScreen(
             LazyColumn(
               modifier = Modifier.fillMaxSize(),
               contentPadding = PaddingValues(16.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp)
+              verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-              item {
-                Text(
-                  "Bookmarks",
-                  style = MaterialTheme.typography.titleMedium,
-                  color = colors.textPrimary,
-                  fontWeight = FontWeight.SemiBold,
-                  modifier = Modifier.padding(bottom = 4.dp)
-                )
+              if (showFrequent) {
+                item {
+                  Text(
+                    "Often visited",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(bottom = 2.dp)
+                  )
+                }
+                val pairs = frequentSites.chunked(2)
+                items(pairs, key = { pair -> pair.joinToString("|") { it.first } }) { rowItems ->
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                    rowItems.forEach { (host, _, url) ->
+                      Surface(
+                        color = colors.card,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, colors.border),
+                        modifier = Modifier.weight(1f).clickable { navigateActiveTab(url) }
+                      ) {
+                        Row(
+                          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                          Surface(
+                            color = colors.accentContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.4f)),
+                            modifier = Modifier.size(28.dp)
+                          ) {
+                            Box(contentAlignment = Alignment.Center) {
+                              Text(
+                                text = host.firstOrNull()?.uppercaseChar()?.toString() ?: "W",
+                                color = colors.accent,
+                                fontFamily = SpaceMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                              )
+                            }
+                          }
+                          Text(
+                            text = host,
+                            color = colors.textPrimary,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                          )
+                        }
+                      }
+                    }
+                    if (rowItems.size == 1) {
+                      Spacer(Modifier.weight(1f))
+                    }
+                  }
+                }
               }
-              items(bookmarks, key = { it.id }) { bm ->
-                Surface(
-                  color = colors.card,
-                  shape = RoundedCornerShape(12.dp),
-                  border = BorderStroke(1.dp, colors.border),
-                  modifier = Modifier.fillMaxWidth().clickable { navigateActiveTab(bm.url) }
-                ) {
-                  Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(UdmPixelIcons.Bookmark, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                      Text(bm.title, color = colors.textPrimary, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                      Text(bm.url, color = colors.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+              if (showBookmarks) {
+                item {
+                  Text(
+                    "Bookmarks",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = if (showFrequent) 6.dp else 0.dp, bottom = 2.dp)
+                  )
+                }
+                items(bookmarks, key = { it.id }) { bm ->
+                  Surface(
+                    color = colors.card,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier.fillMaxWidth().clickable { navigateActiveTab(bm.url) }
+                  ) {
+                    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Icon(UdmPixelIcons.Bookmark, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
+                      Spacer(Modifier.width(12.dp))
+                      Column(modifier = Modifier.weight(1f)) {
+                        Text(bm.title, color = colors.textPrimary, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(bm.url, color = colors.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                      }
                     }
                   }
                 }
@@ -561,18 +670,16 @@ fun BrowserScreen(
               initialUrl = activeTab.url,
               desktopMode = activeTab.desktopMode,
               textZoomPercent = settings.textSizePercent,
+              darkPages = settings.darkPagesEnabled && colors.isDark,
               isIncognito = activeTab.isIncognito,
               globalAdBlock = settings.adBlockEnabled,
               cosmeticEnabled = settings.cosmeticFilteringEnabled,
               blockPopupAds = settings.blockPopupAds,
               redirectProtection = settings.redirectProtection,
-              popupPolicy =
-                app.adBlockEngine.getPopupPolicyForHost(
-                  currentHost,
-                  if (settings.blockPopupAds) "BLOCK" else settings.popupPolicy
-                ),
+              popupPolicy = effectivePopupPolicy,
               hideElementMode = hideElementMode,
               pullToRefreshEnabled = settings.pullToRefreshEnabled,
+              isPullRefreshing = isPullRefreshing,
               softwareLayerFallback = activeTab.softwareLayerFallback,
               webViewPool = viewModel.webViewPool,
               app = app,
@@ -596,15 +703,36 @@ fun BrowserScreen(
               onDetectedMedia = { item -> viewModel.recordDetectedMedia(activeTab.id, item) },
               onRecordResource = { url -> viewModel.recordPageResource(activeTab.id, url) },
               onDownloadRequest = { url, mime ->
-                viewModel.enqueueDirectDownload(
-                  title = FormatUtils.guessFileName(url, mimeType = mime),
-                  url = url,
-                  sourcePageUrl = activeTab.url,
-                  referer = activeTab.url,
-                  mimeType = mime
-                )
+                if (url.startsWith("magnet:", ignoreCase = true) || settings.addWithoutAsking) {
+                  viewModel.addLinkFromInput(url, referer = activeTab.url)
+                } else {
+                  viewModel.openDownloadConfirm(
+                    PendingDownloadConfirm(
+                      url = url,
+                      title = FormatUtils.guessFileName(url, mimeType = mime),
+                      sourcePageUrl = activeTab.url,
+                      referer = activeTab.url,
+                      mimeType = mime,
+                      kind =
+                        when {
+                          url.contains(".m3u8", true) -> TransferKind.HLS
+                          url.contains(".mpd", true) -> TransferKind.DASH
+                          mime.startsWith("video/", true) -> TransferKind.VIDEO
+                          mime.startsWith("audio/", true) -> TransferKind.AUDIO
+                          else -> TransferKind.DIRECT
+                        },
+                      isStream = url.contains(".m3u8", true) || url.contains(".mpd", true)
+                    )
+                  )
+                }
               },
               onPopupNewTab = { popupUrl -> viewModel.newBrowserTab(popupUrl, activeTab.isIncognito) },
+              onAskPopup = { sourceHost, targetUrl ->
+                viewModel.showPopupPrompt(activeTab.id, sourceHost, targetUrl)
+              },
+              onLogBlockedPopup = { sourceHost, targetUrl, reason ->
+                viewModel.logBlockedPopup(sourceHost, targetUrl, reason)
+              },
               onHideElementPicked = { selector ->
                 viewModel.addCustomHideSelector(currentHost, selector)
               },
@@ -617,10 +745,11 @@ fun BrowserScreen(
                   keyboard?.hide()
                 }
               },
-              onPullProgress = { p -> pullProgress = p },
+              onPullProgress = { p -> pullProgressState.floatValue = p },
               onPullRefresh = {
-                pullProgress = 0f
+                pullProgressState.floatValue = 0f
                 isPullRefreshing = true
+                viewModel.updateTabState(activeTab.id) { it.copy(isLoading = true, progress = 5) }
                 viewModel.webViewPool[activeTab.id]?.reload()
               },
               onShowCustomVideo = { view, callback ->
@@ -638,53 +767,76 @@ fun BrowserScreen(
             )
           }
 
-          // Hardware-accelerated Pull-to-Refresh indicator (low-end friendly graphicsLayer transform)
-          if (settings.pullToRefreshEnabled && (pullProgress > 0.01f || isPullRefreshing)) {
-            val animatedPull by animateFloatAsState(
-              targetValue = if (isPullRefreshing) 0.85f else pullProgress,
-              animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-              label = "ptr_pull"
-            )
-            val startOffsetPx = with(density) { -48.dp.toPx() }
-            val maxOffsetPx = with(density) { 58.dp.toPx() }
-            val ready = pullProgress >= 1f || isPullRefreshing
-            Surface(
-              color = colors.raised,
-              shape = CircleShape,
-              border = BorderStroke(1.5.dp, if (ready) colors.accent else colors.border),
-              shadowElevation = 6.dp,
-              modifier =
-                Modifier.align(Alignment.TopCenter)
-                  .size(42.dp)
-                  .graphicsLayer {
-                    val clamped = animatedPull.coerceIn(0f, 1.3f)
-                    translationY = startOffsetPx + (clamped * (maxOffsetPx - startOffsetPx))
-                    alpha = (clamped * 1.6f).coerceIn(0f, 1f)
-                    val s = (0.76f + clamped * 0.24f).coerceIn(0.76f, 1.05f)
-                    scaleX = s
-                    scaleY = s
-                  }
-                  .testTag("browser_pull_refresh_indicator")
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                if (isPullRefreshing) {
-                  CircularProgressIndicator(
-                    color = colors.accent,
-                    strokeWidth = 2.2.dp,
-                    modifier = Modifier.size(20.dp)
-                  )
-                } else {
-                  Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = "Pull to refresh",
-                    tint = if (ready) colors.accent else colors.textPrimary,
-                    modifier =
-                      Modifier.size(20.dp).graphicsLayer {
-                        rotationZ = animatedPull * 270f
-                      }
-                  )
-                }
+          PullToRefreshIndicatorOverlay(
+            enabled = settings.pullToRefreshEnabled,
+            pullProgressState = pullProgressState,
+            isRefreshing = isPullRefreshing,
+            modifier = Modifier.align(Alignment.TopCenter).zIndex(10f)
+          )
+        }
+      }
+    }
+
+    val prompt = pendingPopupPrompt
+    if (prompt != null && prompt.tabId == activeTab.id) {
+      Surface(
+        color = colors.raised,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.55f)),
+        shadowElevation = 10.dp,
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .padding(16.dp)
+            .fillMaxWidth()
+            .zIndex(15f)
+            .testTag("popup_permission_card")
+      ) {
+        Column(
+          modifier = Modifier.padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Text(
+            text = "Open pop-up from ${prompt.sourceHost.ifBlank { "this site" }}?",
+            color = colors.textPrimary,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold
+          )
+          Text(
+            text = prompt.targetUrl,
+            color = colors.textSecondary,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            TextButton(
+              onClick = {
+                viewModel.logBlockedPopup(prompt.sourceHost, prompt.targetUrl, "Blocked by user prompt")
+                viewModel.dismissPopupPrompt()
               }
+            ) {
+              Text("Block", color = colors.error)
+            }
+            TextButton(
+              onClick = {
+                viewModel.newBrowserTab(prompt.targetUrl, activeTab.isIncognito)
+                viewModel.dismissPopupPrompt()
+              }
+            ) {
+              Text("Once", color = colors.textPrimary)
+            }
+            TextButton(
+              onClick = {
+                viewModel.setSitePopupPolicy(prompt.sourceHost, "ALLOW")
+                viewModel.newBrowserTab(prompt.targetUrl, activeTab.isIncognito)
+                viewModel.dismissPopupPrompt()
+              }
+            ) {
+              Text("Always", color = colors.accent, fontWeight = FontWeight.Bold)
             }
           }
         }
@@ -845,6 +997,7 @@ fun BrowserScreen(
   if (showDetectedDownloadsDialog) {
     DetectedMediaDownloadsDialog(
       mediaItems = activeTab.detectedMedia,
+      hideSmallFiles = settings.hideSmallDetectedFiles,
       isScanning = isScanningMedia,
       canScan = activeTab.url.isNotBlank(),
       onRescan = {
@@ -855,20 +1008,26 @@ fun BrowserScreen(
       },
       onDismiss = { showDetectedDownloadsDialog = false },
       onDownloadMedia = { m ->
-        viewModel.enqueueDirectDownload(
-          title = m.title,
-          url = m.url,
-          kind =
-            when {
-              m.url.contains(".m3u8", true) -> TransferKind.HLS
-              m.url.contains(".mpd", true) -> TransferKind.DASH
-              m.isAudio -> TransferKind.AUDIO
-              else -> TransferKind.VIDEO
-            },
-          sourcePageUrl = activeTab.url,
-          referer = activeTab.url,
-          userAgent = m.userAgent,
-          mimeType = m.mimeType
+        showDetectedDownloadsDialog = false
+        val detectedKind =
+          when {
+            m.url.contains(".m3u8", true) -> TransferKind.HLS
+            m.url.contains(".mpd", true) -> TransferKind.DASH
+            m.isAudio -> TransferKind.AUDIO
+            else -> TransferKind.VIDEO
+          }
+        viewModel.openDownloadConfirm(
+          PendingDownloadConfirm(
+            url = m.url,
+            title = m.title,
+            sourcePageUrl = activeTab.url,
+            referer = m.referer.ifBlank { activeTab.url },
+            userAgent = m.userAgent,
+            mimeType = m.mimeType,
+            kind = detectedKind,
+            estimatedBytes = m.sizeBytes,
+            isStream = m.isStream
+          )
         )
       }
     )
@@ -880,24 +1039,306 @@ fun BrowserScreen(
       resources = activeTab.pageResources,
       onDismiss = { showResourcesDialog = false },
       onDownloadMedia = { m ->
-        viewModel.enqueueDirectDownload(
-          title = m.title,
-          url = m.url,
-          kind =
-            when {
-              m.url.contains(".m3u8", true) -> TransferKind.HLS
-              m.url.contains(".mpd", true) -> TransferKind.DASH
-              m.isAudio -> TransferKind.AUDIO
-              else -> TransferKind.VIDEO
-            },
-          sourcePageUrl = activeTab.url,
-          referer = activeTab.url,
-          userAgent = m.userAgent,
-          mimeType = m.mimeType
+        showResourcesDialog = false
+        val detectedKind =
+          when {
+            m.url.contains(".m3u8", true) -> TransferKind.HLS
+            m.url.contains(".mpd", true) -> TransferKind.DASH
+            m.isAudio -> TransferKind.AUDIO
+            else -> TransferKind.VIDEO
+          }
+        viewModel.openDownloadConfirm(
+          PendingDownloadConfirm(
+            url = m.url,
+            title = m.title,
+            sourcePageUrl = activeTab.url,
+            referer = m.referer.ifBlank { activeTab.url },
+            userAgent = m.userAgent,
+            mimeType = m.mimeType,
+            kind = detectedKind,
+            estimatedBytes = m.sizeBytes,
+            isStream = m.isStream
+          )
         )
       },
       onDownloadUrl = { url -> viewModel.addLinkFromInput(url, referer = activeTab.url) }
     )
+  }
+
+  val confirmItem = pendingDownloadConfirm
+  if (confirmItem != null) {
+    val storageStats = remember(confirmItem.url) { viewModel.getStorageStats() }
+    val folderPresets = remember(confirmItem.url) { viewModel.getSaveFolderPresets() }
+    val defaultFolder = remember(confirmItem.url, settings.storageTreeUri, settings.sortByTypeSubfolders) {
+      viewModel.getDefaultDownloadFolderPath(confirmItem.title, confirmItem.mimeType)
+    }
+    DownloadConfirmDialog(
+      pending = confirmItem,
+      settings = settings,
+      storageStats = storageStats,
+      defaultFolderPath = defaultFolder,
+      folderPresets = folderPresets,
+      onProbeUrl = { u, ref, ua, proxy -> viewModel.probeDownloadConfirmUrl(u, ref, ua, proxy) },
+      onCopyLink = { link -> viewModel.copyToClipboard("Download link", link) },
+      onDismiss = { viewModel.dismissDownloadConfirm() },
+      onConfirm = {
+        u,
+        stem,
+        ext,
+        pathOrUri,
+        wifiOnly,
+        retryEnabled,
+        useProxy,
+        proxyAddress,
+        hiddenFile,
+        useAdvancedMethod,
+        partsCount,
+        useSystemDm,
+        ref,
+        ua,
+        mime,
+        totalBytes,
+        startImmediately ->
+        viewModel.submitConfirmedDownload(
+          url = u,
+          fileNameStem = stem,
+          fileExtension = ext,
+          savePathOrTreeUri = pathOrUri,
+          wifiOnly = wifiOnly,
+          retryEnabled = retryEnabled,
+          useProxy = useProxy,
+          proxyAddress = proxyAddress,
+          hiddenFile = hiddenFile,
+          useAdvancedMethod = useAdvancedMethod,
+          partsCount = partsCount,
+          useSystemDownloadManager = useSystemDm,
+          sourcePageUrl = confirmItem.sourcePageUrl,
+          referer = ref,
+          userAgent = ua,
+          mimeType = mime,
+          kind = confirmItem.kind,
+          totalBytes = totalBytes,
+          startImmediately = startImmediately
+        )
+      }
+    )
+  }
+}
+
+@Composable
+private fun PullToRefreshIndicatorOverlay(
+  enabled: Boolean,
+  pullProgressState: MutableFloatState,
+  isRefreshing: Boolean,
+  modifier: Modifier = Modifier
+) {
+  val colors = LocalUdmColors.current
+  val density = LocalDensity.current
+  val isVisible by remember(enabled, pullProgressState, isRefreshing) {
+    derivedStateOf { enabled && (isRefreshing || pullProgressState.floatValue > 0.01f) }
+  }
+  if (!isVisible) return
+
+  val ready by remember(pullProgressState, isRefreshing) {
+    derivedStateOf { isRefreshing || pullProgressState.floatValue >= 1f }
+  }
+  val refreshSettle by animateFloatAsState(
+    targetValue = if (isRefreshing) 0.9f else 0f,
+    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+    label = "ptr_settle"
+  )
+  val startOffsetPx = with(density) { -46.dp.toPx() }
+  val maxOffsetPx = with(density) { 56.dp.toPx() }
+
+  Surface(
+    color = colors.raised,
+    shape = CircleShape,
+    border = BorderStroke(1.5.dp, if (ready) colors.accent else colors.border),
+    shadowElevation = 8.dp,
+    modifier =
+      modifier
+        .size(44.dp)
+        .graphicsLayer {
+          val p = if (isRefreshing) refreshSettle else pullProgressState.floatValue
+          val clamped = p.coerceIn(0f, 1.35f)
+          translationY = startOffsetPx + (clamped * (maxOffsetPx - startOffsetPx))
+          alpha = (clamped * 2f).coerceIn(0f, 1f)
+          val s = (0.78f + clamped * 0.22f).coerceIn(0.78f, 1.06f)
+          scaleX = s
+          scaleY = s
+        }
+        .testTag("browser_pull_refresh_indicator")
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      if (isRefreshing) {
+        CircularProgressIndicator(
+          color = colors.accent,
+          strokeWidth = 2.4.dp,
+          modifier = Modifier.size(20.dp)
+        )
+      } else {
+        Icon(
+          imageVector = Icons.Default.Refresh,
+          contentDescription = "Pull to refresh",
+          tint = if (ready) colors.accent else colors.textPrimary,
+          modifier =
+            Modifier.size(21.dp).graphicsLayer {
+              rotationZ = pullProgressState.floatValue * 270f
+            }
+        )
+      }
+    }
+  }
+}
+
+private class PullRefreshWebViewHost(context: android.content.Context) : FrameLayout(context) {
+  var webView: WebView? = null
+  var pullToRefreshEnabled: Boolean = true
+  var hideElementMode: Boolean = false
+  var isRefreshing: Boolean = false
+  var onWebViewTouched: (() -> Unit)? = null
+  var onPullProgress: ((Float) -> Unit)? = null
+  var onPullRefresh: (() -> Unit)? = null
+
+  private val density = context.resources.displayMetrics.density
+  private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceIn(4f * density, 12f * density)
+  private val triggerThresholdPx = 44f * density
+  private val maxPullPx = 88f * density
+  private val damping = 0.72f
+
+  private var downX = 0f
+  private var downY = 0f
+  private var dragStartY = 0f
+  private var armedAtTop = false
+  private var isBeingDragged = false
+  private var lastPullRatio = 0f
+
+  fun attachWebView(wv: WebView) {
+    if (webView === wv && wv.parent === this) return
+    (wv.parent as? ViewGroup)?.removeView(wv)
+    removeAllViews()
+    webView = wv
+    addView(wv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+  }
+
+  private fun isAtTop(): Boolean {
+    val wv = webView ?: return false
+    return wv.scrollY <= 0 && !wv.canScrollVertically(-1)
+  }
+
+  override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+    when (ev.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        onWebViewTouched?.invoke()
+        webView?.let { wv ->
+          if (!wv.hasFocus()) wv.requestFocusFromTouch()
+        }
+        downX = ev.x
+        downY = ev.y
+        dragStartY = ev.y
+        isBeingDragged = false
+        lastPullRatio = 0f
+        armedAtTop = pullToRefreshEnabled && !hideElementMode && !isRefreshing && isAtTop()
+        return false
+      }
+      MotionEvent.ACTION_MOVE -> {
+        if (!pullToRefreshEnabled || hideElementMode || isRefreshing || ev.pointerCount > 1) {
+          armedAtTop = false
+          return false
+        }
+        if (isBeingDragged) return true
+        val dy = ev.y - downY
+        val dx = kotlin.math.abs(ev.x - downX)
+        if (dy < -touchSlopPx) {
+          armedAtTop = false
+          return false
+        }
+        if (armedAtTop && isAtTop() && dy > touchSlopPx && dy > dx * 1.15f) {
+          isBeingDragged = true
+          dragStartY = ev.y
+          lastPullRatio = 0f
+          parent?.requestDisallowInterceptTouchEvent(true)
+          return true
+        }
+        return false
+      }
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        armedAtTop = false
+        isBeingDragged = false
+        return false
+      }
+    }
+    return false
+  }
+
+  @SuppressLint("ClickableViewAccessibility")
+  override fun onTouchEvent(ev: MotionEvent): Boolean {
+    if (!pullToRefreshEnabled || hideElementMode || isRefreshing) {
+      resetPullVisuals()
+      return false
+    }
+    when (ev.actionMasked) {
+      MotionEvent.ACTION_DOWN -> return true
+      MotionEvent.ACTION_MOVE -> {
+        if (ev.pointerCount > 1) {
+          resetPullVisuals()
+          return false
+        }
+        if (!isBeingDragged) {
+          val dy = ev.y - downY
+          val dx = kotlin.math.abs(ev.x - downX)
+          if (armedAtTop && isAtTop() && dy > touchSlopPx && dy > dx * 1.15f) {
+            isBeingDragged = true
+            dragStartY = ev.y
+            parent?.requestDisallowInterceptTouchEvent(true)
+          } else {
+            return true
+          }
+        }
+        val rawDelta = ev.y - dragStartY
+        if (rawDelta <= 0f) {
+          lastPullRatio = 0f
+          onPullProgress?.invoke(0f)
+          webView?.translationY = 0f
+          return true
+        }
+        val damped = (rawDelta * damping).coerceAtMost(maxPullPx)
+        val ratio = (damped / triggerThresholdPx).coerceIn(0f, 1.4f)
+        if (lastPullRatio < 1f && ratio >= 1f) {
+          performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        lastPullRatio = ratio
+        onPullProgress?.invoke(ratio)
+        webView?.translationY = (rawDelta * 0.2f).coerceAtMost(24f * density)
+        return true
+      }
+      MotionEvent.ACTION_UP -> {
+        val shouldRefresh = isBeingDragged && lastPullRatio >= 1f
+        resetPullVisuals()
+        if (shouldRefresh) {
+          onPullRefresh?.invoke()
+        }
+        return true
+      }
+      MotionEvent.ACTION_CANCEL -> {
+        resetPullVisuals()
+        return true
+      }
+    }
+    return super.onTouchEvent(ev)
+  }
+
+  private fun resetPullVisuals() {
+    armedAtTop = false
+    isBeingDragged = false
+    lastPullRatio = 0f
+    parent?.requestDisallowInterceptTouchEvent(false)
+    onPullProgress?.invoke(0f)
+    webView?.let { wv ->
+      if (wv.translationY != 0f) {
+        wv.animate().translationY(0f).setDuration(150).start()
+      }
+    }
   }
 }
 
@@ -908,6 +1349,7 @@ private fun UdmWebViewContainer(
   initialUrl: String,
   desktopMode: Boolean,
   textZoomPercent: Int,
+  darkPages: Boolean,
   isIncognito: Boolean,
   globalAdBlock: Boolean,
   cosmeticEnabled: Boolean,
@@ -916,6 +1358,7 @@ private fun UdmWebViewContainer(
   popupPolicy: String,
   hideElementMode: Boolean,
   pullToRefreshEnabled: Boolean,
+  isPullRefreshing: Boolean,
   softwareLayerFallback: Boolean,
   webViewPool: MutableMap<String, WebView>,
   app: UdmApplication,
@@ -925,6 +1368,8 @@ private fun UdmWebViewContainer(
   onRecordResource: (String) -> Unit,
   onDownloadRequest: (url: String, mime: String) -> Unit,
   onPopupNewTab: (String) -> Unit,
+  onAskPopup: (sourceHost: String, targetUrl: String) -> Unit,
+  onLogBlockedPopup: (sourceHost: String, targetUrl: String, reason: String) -> Unit,
   onHideElementPicked: (selector: String) -> Unit,
   onRendererCrash: (didCrash: Boolean) -> Unit,
   onWebViewTouched: () -> Unit,
@@ -942,20 +1387,35 @@ private fun UdmWebViewContainer(
 
   AndroidView(
     factory = { ctx ->
+      val host = PullRefreshWebViewHost(ctx).apply {
+        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        this.pullToRefreshEnabled = pullToRefreshEnabled
+        this.hideElementMode = hideElementMode
+        this.isRefreshing = isPullRefreshing
+        this.onWebViewTouched = onWebViewTouched
+        this.onPullProgress = onPullProgress
+        this.onPullRefresh = onPullRefresh
+      }
+
       val existing = webViewPool[tabId]
       if (existing != null) {
-        (existing.parent as? ViewGroup)?.removeView(existing)
         (existing.tag as? WebViewThreadSafeState)?.let { holder ->
-          holder.pullToRefreshEnabled = pullToRefreshEnabled
+          holder.adBlockEnabled = globalAdBlock
+          holder.cosmeticEnabled = cosmeticEnabled
+          holder.blockPopupAds = blockPopupAds
+          holder.redirectProtection = redirectProtection
+          holder.popupPolicy = popupPolicy
           holder.hideElementMode = hideElementMode
-          holder.onWebViewTouched = onWebViewTouched
-          holder.onPullProgress = onPullProgress
-          holder.onPullRefresh = onPullRefresh
           holder.onShowCustomVideo = onShowCustomVideo
           holder.onHideCustomVideo = onHideCustomVideo
         }
+        applyDarkPageSetting(existing.settings, darkPages)
+        existing.overScrollMode =
+          if (pullToRefreshEnabled) View.OVER_SCROLL_NEVER
+          else View.OVER_SCROLL_IF_CONTENT_SCROLLS
         existing.onResume()
-        return@AndroidView existing
+        host.attachWebView(existing)
+        return@AndroidView host
       }
 
       val holder = WebViewThreadSafeState(
@@ -965,19 +1425,16 @@ private fun UdmWebViewContainer(
           if (desktopMode) "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
           else VideoExtractorEngine.DEFAULT_UA,
         adBlockEnabled = globalAdBlock,
+        cosmeticEnabled = cosmeticEnabled,
         blockPopupAds = blockPopupAds,
         redirectProtection = redirectProtection,
         popupPolicy = popupPolicy,
-        pullToRefreshEnabled = pullToRefreshEnabled,
         hideElementMode = hideElementMode,
-        onWebViewTouched = onWebViewTouched,
-        onPullProgress = onPullProgress,
-        onPullRefresh = onPullRefresh,
         onShowCustomVideo = onShowCustomVideo,
         onHideCustomVideo = onHideCustomVideo
       )
 
-      WebView(ctx).apply {
+      val created = WebView(ctx).apply {
         tag = holder
         layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         isFocusable = true
@@ -989,93 +1446,9 @@ private fun UdmWebViewContainer(
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(this, !isIncognito)
         overScrollMode =
-          if (holder.pullToRefreshEnabled) View.OVER_SCROLL_NEVER
+          if (pullToRefreshEnabled) View.OVER_SCROLL_NEVER
           else View.OVER_SCROLL_IF_CONTENT_SCROLLS
 
-        val density = ctx.resources.displayMetrics.density
-        val triggerThresholdPx = 56f * density
-        val maxPullPx = 92f * density
-        val touchSlopPx = 8f * density
-        var downX = 0f
-        var downY = 0f
-        var pullStartY = 0f
-        var armedAtTop = false
-        var isPulling = false
-        var lastPullRatio = 0f
-
-        setOnTouchListener { v, event ->
-          when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-              holder.onWebViewTouched?.invoke()
-              if (!v.hasFocus()) v.requestFocusFromTouch()
-              downX = event.x
-              downY = event.y
-              pullStartY = event.y
-              armedAtTop = holder.pullToRefreshEnabled && !holder.hideElementMode && !v.canScrollVertically(-1)
-              isPulling = false
-              lastPullRatio = 0f
-              false
-            }
-            MotionEvent.ACTION_MOVE -> {
-              if (!holder.pullToRefreshEnabled || holder.hideElementMode || event.pointerCount > 1) {
-                if (isPulling) {
-                  isPulling = false
-                  lastPullRatio = 0f
-                  holder.onPullProgress?.invoke(0f)
-                }
-                return@setOnTouchListener false
-              }
-              if (!isPulling) {
-                if (armedAtTop && !v.canScrollVertically(-1)) {
-                  val dy = event.y - downY
-                  val dx = kotlin.math.abs(event.x - downX)
-                  if (dy > touchSlopPx && dy > dx * 1.25f) {
-                    isPulling = true
-                    pullStartY = event.y
-                    v.cancelLongPress()
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                  }
-                } else {
-                  armedAtTop = false
-                }
-              }
-              if (isPulling) {
-                val rawDelta = event.y - pullStartY
-                if (rawDelta <= 0f) {
-                  isPulling = false
-                  lastPullRatio = 0f
-                  holder.onPullProgress?.invoke(0f)
-                  false
-                } else {
-                  val damped = (rawDelta * 0.62f).coerceAtMost(maxPullPx)
-                  lastPullRatio = (damped / triggerThresholdPx).coerceIn(0f, 1.35f)
-                  holder.onPullProgress?.invoke(lastPullRatio)
-                  true
-                }
-              } else {
-                false
-              }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-              armedAtTop = false
-              v.parent?.requestDisallowInterceptTouchEvent(false)
-              if (isPulling) {
-                isPulling = false
-                val shouldRefresh = event.actionMasked == MotionEvent.ACTION_UP && lastPullRatio >= 1f
-                lastPullRatio = 0f
-                if (shouldRefresh) {
-                  holder.onPullRefresh?.invoke()
-                } else {
-                  holder.onPullProgress?.invoke(0f)
-                }
-                true
-              } else {
-                false
-              }
-            }
-            else -> false
-          }
-        }
         settings.apply {
           javaScriptEnabled = true
           domStorageEnabled = true
@@ -1090,8 +1463,9 @@ private fun UdmWebViewContainer(
           mediaPlaybackRequiresUserGesture = false
           mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
           setSupportMultipleWindows(true)
-          javaScriptCanOpenWindowsAutomatically = holder.popupPolicy == "ALLOW"
+          javaScriptCanOpenWindowsAutomatically = holder.popupPolicy == "ALLOW" || holder.popupPolicy == "ASK"
           userAgentString = holder.userAgent
+          applyDarkPageSetting(this, darkPages)
         }
         addJavascriptInterface(
           object {
@@ -1116,7 +1490,9 @@ private fun UdmWebViewContainer(
 
             @JavascriptInterface
             fun onPopupBlocked(url: String) {
+              val sourceHost = runCatching { Uri.parse(holder.currentUrl).host.orEmpty() }.getOrDefault("")
               app.adBlockEngine.recordPopupBlocked()
+              post { onLogBlockedPopup(sourceHost, url, "Blocked script pop-up") }
             }
           },
           "UdmBridge"
@@ -1124,14 +1500,36 @@ private fun UdmWebViewContainer(
 
         webViewClient =
           object : WebViewClient() {
+            private fun injectPageShields(view: WebView?, url: String?) {
+              if (view == null || url.isNullOrBlank()) return
+              val host = runCatching { Uri.parse(url).host }.getOrNull()
+              if (holder.adBlockEnabled && holder.cosmeticEnabled) {
+                val cssScript = app.adBlockEngine.buildCosmeticCssScript(host)
+                if (cssScript.isNotBlank()) view.evaluateJavascript(cssScript, null)
+              }
+              val shieldJs =
+                app.adBlockEngine.buildPopupShieldScript(
+                  pageHost = host,
+                  blockPopupAds = holder.blockPopupAds,
+                  globalPopupPolicy = holder.popupPolicy,
+                  adBlockEnabled = holder.adBlockEnabled,
+                  cosmeticEnabled = holder.cosmeticEnabled
+                )
+              if (shieldJs.isNotBlank()) view.evaluateJavascript(shieldJs, null)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
               super.onPageStarted(view, url, favicon)
               if (!url.isNullOrBlank()) {
                 holder.currentUrl = url
-                val host = runCatching { Uri.parse(url).host }.getOrNull()
-                val shieldJs = app.adBlockEngine.buildPopupShieldScript(host, holder.blockPopupAds)
-                if (shieldJs.isNotBlank()) view?.evaluateJavascript(shieldJs, null)
+                holder.notifiedBlockedUrls.clear()
+                injectPageShields(view, url)
               }
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+              super.onPageCommitVisible(view, url)
+              injectPageShields(view, url ?: holder.currentUrl)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -1139,7 +1537,28 @@ private fun UdmWebViewContainer(
               val pageUrl =
                 if (request.isForMainFrame) reqUrl
                 else request.requestHeaders["Referer"] ?: holder.currentUrl
-              if (app.adBlockEngine.shouldBlockRequest(reqUrl, pageUrl, holder.adBlockEnabled)) {
+              val acceptHeader = request.requestHeaders["Accept"]
+              if (
+                app.adBlockEngine.shouldBlockRequest(
+                  requestUrl = reqUrl,
+                  pageUrl = pageUrl,
+                  globalAdBlockEnabled = holder.adBlockEnabled,
+                  acceptHeader = acceptHeader,
+                  isMainFrame = request.isForMainFrame
+                )
+              ) {
+                if (
+                  !request.isForMainFrame &&
+                  holder.adBlockEnabled &&
+                  holder.cosmeticEnabled &&
+                  holder.notifiedBlockedUrls.size < 80 &&
+                  holder.notifiedBlockedUrls.add(reqUrl)
+                ) {
+                  val quotedUrl = JSONObject.quote(reqUrl)
+                  view?.post {
+                    view.evaluateJavascript("window.__udmNotifyBlockedUrl&&window.__udmNotifyBlockedUrl($quotedUrl);", null)
+                  }
+                }
                 return WebResourceResponse(
                   "text/plain",
                   "utf-8",
@@ -1149,11 +1568,10 @@ private fun UdmWebViewContainer(
                   ByteArrayInputStream(ByteArray(0))
                 )
               }
-              val mimeHint = request.requestHeaders["Accept"]
               val media =
                 MediaSniffer.classifyMediaCandidate(
                   url = reqUrl,
-                  mimeType = mimeHint,
+                  mimeType = acceptHeader,
                   contentLength = -1L,
                   pageTitle = holder.currentTitle,
                   referer = pageUrl,
@@ -1173,36 +1591,52 @@ private fun UdmWebViewContainer(
                 onDownloadRequest(u, "application/x-bittorrent")
                 return true
               }
-              val blockedPopup =
-                app.adBlockEngine.isPopupOrAdRedirect(
+              if (request.isRedirect) {
+                holder.redirectHopCount += 1
+              } else {
+                holder.redirectHopCount = 0
+              }
+              val sourceHost = runCatching { Uri.parse(holder.currentUrl).host.orEmpty() }.getOrDefault("")
+              val decision =
+                app.adBlockEngine.evaluateNavigation(
                   targetUrl = u,
                   currentPageUrl = holder.currentUrl,
                   blockPopupAds = holder.blockPopupAds,
                   redirectProtection = holder.redirectProtection,
+                  globalPopupPolicy = holder.popupPolicy,
                   hasUserGesture = request.hasGesture(),
                   isRedirect = request.isRedirect,
-                  isForMainFrame = request.isForMainFrame
+                  isForMainFrame = request.isForMainFrame,
+                  isNewWindowRequest = false,
+                  redirectHopCount = holder.redirectHopCount
                 )
-              if (blockedPopup) {
-                app.adBlockEngine.recordPopupBlocked()
-                return true
+              return when (decision.action) {
+                com.example.engine.NavigationAction.BLOCK_REDIRECT -> {
+                  app.adBlockEngine.recordRedirectBlocked()
+                  view?.post { onLogBlockedPopup(sourceHost, u, decision.reason) }
+                  true
+                }
+                com.example.engine.NavigationAction.BLOCK_POPUP -> {
+                  app.adBlockEngine.recordPopupBlocked()
+                  view?.post { onLogBlockedPopup(sourceHost, u, decision.reason) }
+                  true
+                }
+                com.example.engine.NavigationAction.ASK_POPUP -> {
+                  view?.post { onAskPopup(sourceHost, u) }
+                  true
+                }
+                com.example.engine.NavigationAction.ALLOW -> false
               }
-              return false
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
               super.onPageFinished(view, url)
               if (view == null || url == null) return
+              holder.redirectHopCount = 0
               val pageTitle = view.title.orEmpty()
               holder.currentUrl = url
               holder.currentTitle = pageTitle
-              val host = runCatching { Uri.parse(url).host }.getOrNull()
-              val shieldJs = app.adBlockEngine.buildPopupShieldScript(host, holder.blockPopupAds)
-              if (shieldJs.isNotBlank()) view.evaluateJavascript(shieldJs, null)
-              if (holder.adBlockEnabled && cosmeticEnabled) {
-                val cssScript = app.adBlockEngine.buildCosmeticCssScript(host)
-                if (cssScript.isNotBlank()) view.evaluateJavascript(cssScript, null)
-              }
+              injectPageShields(view, url)
               view.evaluateJavascript(MEDIA_SCAN_JS, null)
               onStateChange(pageTitle, url, false, 100, view.canGoBack(), view.canGoForward())
               onPageFinished(pageTitle, url)
@@ -1276,15 +1710,89 @@ private fun UdmWebViewContainer(
             }
 
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
-              if (holder.blockPopupAds || holder.popupPolicy != "ALLOW") {
-                app.adBlockEngine.recordPopupBlocked()
-                return false
-              }
+              val sourceHost = runCatching { Uri.parse(holder.currentUrl).host.orEmpty() }.getOrDefault("")
               val href = view?.hitTestResult?.extra
               if (!href.isNullOrBlank()) {
-                onPopupNewTab(href)
+                val decision =
+                  app.adBlockEngine.evaluateNavigation(
+                    targetUrl = href,
+                    currentPageUrl = holder.currentUrl,
+                    blockPopupAds = holder.blockPopupAds,
+                    redirectProtection = holder.redirectProtection,
+                    globalPopupPolicy = holder.popupPolicy,
+                    hasUserGesture = isUserGesture,
+                    isRedirect = false,
+                    isForMainFrame = true,
+                    isNewWindowRequest = true
+                  )
+                when (decision.action) {
+                  com.example.engine.NavigationAction.ALLOW -> onPopupNewTab(href)
+                  com.example.engine.NavigationAction.ASK_POPUP -> onAskPopup(sourceHost, href)
+                  com.example.engine.NavigationAction.BLOCK_POPUP -> {
+                    app.adBlockEngine.recordPopupBlocked()
+                    onLogBlockedPopup(sourceHost, href, decision.reason)
+                  }
+                  com.example.engine.NavigationAction.BLOCK_REDIRECT -> {
+                    app.adBlockEngine.recordRedirectBlocked()
+                    onLogBlockedPopup(sourceHost, href, decision.reason)
+                  }
+                }
+                return false
               }
-              // Returning false since we handle the new tab URL directly without attaching a WebViewTransport target
+
+              // Capture dynamic JS window.open URL via an ephemeral WebViewTransport
+              val transport = resultMsg?.obj as? WebView.WebViewTransport
+              if (transport != null && view != null) {
+                val probe = WebView(view.context)
+                var resolved = false
+                fun handleTarget(target: String) {
+                  if (resolved) return
+                  resolved = true
+                  val decision =
+                    app.adBlockEngine.evaluateNavigation(
+                      targetUrl = target,
+                      currentPageUrl = holder.currentUrl,
+                      blockPopupAds = holder.blockPopupAds,
+                      redirectProtection = holder.redirectProtection,
+                      globalPopupPolicy = holder.popupPolicy,
+                      hasUserGesture = isUserGesture,
+                      isRedirect = false,
+                      isForMainFrame = true,
+                      isNewWindowRequest = true
+                    )
+                  when (decision.action) {
+                    com.example.engine.NavigationAction.ALLOW -> onPopupNewTab(target)
+                    com.example.engine.NavigationAction.ASK_POPUP -> onAskPopup(sourceHost, target)
+                    com.example.engine.NavigationAction.BLOCK_POPUP -> {
+                      app.adBlockEngine.recordPopupBlocked()
+                      onLogBlockedPopup(sourceHost, target, decision.reason)
+                    }
+                    com.example.engine.NavigationAction.BLOCK_REDIRECT -> {
+                      app.adBlockEngine.recordRedirectBlocked()
+                      onLogBlockedPopup(sourceHost, target, decision.reason)
+                    }
+                  }
+                  probe.post { runCatching { probe.destroy() } }
+                }
+                probe.webViewClient =
+                  object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                      req?.url?.toString()?.let { handleTarget(it) }
+                      return true
+                    }
+
+                    override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
+                      if (!url.isNullOrBlank()) handleTarget(url)
+                      v?.stopLoading()
+                    }
+                  }
+                transport.webView = probe
+                resultMsg.sendToTarget()
+                return true
+              }
+
+              app.adBlockEngine.recordPopupBlocked()
+              onLogBlockedPopup(sourceHost, "window.open()", "Blocked script pop-up window")
               return false
             }
           }
@@ -1298,26 +1806,39 @@ private fun UdmWebViewContainer(
         webViewPool[tabId] = this
         loadUrl(initialUrl)
       }
+      host.attachWebView(created)
+      host
     },
-    update = { wv ->
-      wv.settings.textZoom = textZoomPercent
-      wv.settings.domStorageEnabled = true
-      wv.settings.javaScriptCanOpenWindowsAutomatically = popupPolicy == "ALLOW" && !blockPopupAds
-      wv.overScrollMode =
+    update = { host ->
+      host.pullToRefreshEnabled = pullToRefreshEnabled
+      host.hideElementMode = hideElementMode
+      host.isRefreshing = isPullRefreshing
+      host.onWebViewTouched = onWebViewTouched
+      host.onPullProgress = onPullProgress
+      host.onPullRefresh = onPullRefresh
+      val wv = host.webView ?: return@AndroidView
+      if (wv.settings.textZoom != textZoomPercent) {
+        wv.settings.textZoom = textZoomPercent
+      }
+      applyDarkPageSetting(wv.settings, darkPages)
+      val desiredJsPopup = popupPolicy == "ALLOW" || popupPolicy == "ASK"
+      if (wv.settings.javaScriptCanOpenWindowsAutomatically != desiredJsPopup) {
+        wv.settings.javaScriptCanOpenWindowsAutomatically = desiredJsPopup
+      }
+      val desiredOverScroll =
         if (pullToRefreshEnabled) View.OVER_SCROLL_NEVER
         else View.OVER_SCROLL_IF_CONTENT_SCROLLS
-      CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !isIncognito)
+      if (wv.overScrollMode != desiredOverScroll) {
+        wv.overScrollMode = desiredOverScroll
+      }
       (wv.tag as? WebViewThreadSafeState)?.let { holder ->
         holder.adBlockEnabled = globalAdBlock
+        holder.cosmeticEnabled = cosmeticEnabled
         holder.blockPopupAds = blockPopupAds
         holder.redirectProtection = redirectProtection
         holder.popupPolicy = popupPolicy
-        holder.pullToRefreshEnabled = pullToRefreshEnabled
         holder.hideElementMode = hideElementMode
         holder.userAgent = wv.settings.userAgentString
-        holder.onWebViewTouched = onWebViewTouched
-        holder.onPullProgress = onPullProgress
-        holder.onPullRefresh = onPullRefresh
         holder.onShowCustomVideo = onShowCustomVideo
         holder.onHideCustomVideo = onHideCustomVideo
       }
@@ -1327,6 +1848,21 @@ private fun UdmWebViewContainer(
     },
     modifier = Modifier.fillMaxSize()
   )
+}
+
+private fun applyDarkPageSetting(ws: WebSettings, dark: Boolean) {
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    if (ws.isAlgorithmicDarkeningAllowed != dark) {
+      ws.isAlgorithmicDarkeningAllowed = dark
+    }
+  } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    @Suppress("DEPRECATION")
+    val desired = if (dark) WebSettings.FORCE_DARK_ON else WebSettings.FORCE_DARK_OFF
+    @Suppress("DEPRECATION")
+    if (ws.forceDark != desired) {
+      ws.forceDark = desired
+    }
+  }
 }
 
 private fun shouldRecordNetworkResource(url: String): Boolean {
@@ -1341,14 +1877,13 @@ private class WebViewThreadSafeState(
   @Volatile var currentTitle: String,
   @Volatile var userAgent: String,
   @Volatile var adBlockEnabled: Boolean,
+  @Volatile var cosmeticEnabled: Boolean,
   @Volatile var blockPopupAds: Boolean,
   @Volatile var redirectProtection: Boolean,
   @Volatile var popupPolicy: String,
-  @Volatile var pullToRefreshEnabled: Boolean = true,
+  @Volatile var redirectHopCount: Int = 0,
   @Volatile var hideElementMode: Boolean = false,
-  @Volatile var onWebViewTouched: (() -> Unit)? = null,
-  @Volatile var onPullProgress: ((Float) -> Unit)? = null,
-  @Volatile var onPullRefresh: (() -> Unit)? = null,
+  val notifiedBlockedUrls: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>()),
   @Volatile var onShowCustomVideo: ((View, WebChromeClient.CustomViewCallback?) -> Unit)? = null,
   @Volatile var onHideCustomVideo: (() -> Unit)? = null
 )

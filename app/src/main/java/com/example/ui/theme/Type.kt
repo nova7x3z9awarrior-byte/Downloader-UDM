@@ -26,12 +26,31 @@ val SilkscreenFontFamily = FontFamily(
 )
 
 fun buildUdmTypography(preset: FontStylePreset): Typography {
+  val titleFamily =
+    when (preset) {
+      FontStylePreset.DEFAULT -> InterFontFamily
+      FontStylePreset.COMPACT -> SilkscreenFontFamily
+      FontStylePreset.SYSTEM -> SpaceMonoFontFamily
+    }
   val bodyFamily =
     when (preset) {
       FontStylePreset.DEFAULT -> InterFontFamily
-      FontStylePreset.COMPACT -> SpaceMonoFontFamily
-      FontStylePreset.SYSTEM -> FontFamily.SansSerif
+      FontStylePreset.COMPACT -> InterFontFamily
+      FontStylePreset.SYSTEM -> InterFontFamily
     }
+  val numberFamily =
+    when (preset) {
+      FontStylePreset.DEFAULT -> InterFontFamily
+      FontStylePreset.COMPACT -> SpaceMonoFontFamily
+      FontStylePreset.SYSTEM -> SpaceMonoFontFamily
+    }
+  val nameFamily =
+    when (preset) {
+      FontStylePreset.DEFAULT -> InterFontFamily
+      FontStylePreset.COMPACT -> InterFontFamily
+      FontStylePreset.SYSTEM -> SpaceMonoFontFamily
+    }
+
   return Typography(
     displaySmall =
       TextStyle(
@@ -43,35 +62,35 @@ fun buildUdmTypography(preset: FontStylePreset): Typography {
       ),
     headlineSmall =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = titleFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
+        fontSize = if (preset == FontStylePreset.COMPACT) 18.sp else 20.sp,
         lineHeight = 26.sp
       ),
     titleLarge =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = titleFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 18.sp,
+        fontSize = if (preset == FontStylePreset.COMPACT) 16.sp else 18.sp,
         lineHeight = 24.sp
       ),
     titleMedium =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = nameFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
         lineHeight = 21.sp
       ),
     titleSmall =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = nameFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 13.sp,
         lineHeight = 18.sp
       ),
     bodyLarge =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = nameFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
         lineHeight = 22.sp
@@ -92,14 +111,14 @@ fun buildUdmTypography(preset: FontStylePreset): Typography {
       ),
     labelLarge =
       TextStyle(
-        fontFamily = bodyFamily,
+        fontFamily = titleFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 18.sp
       ),
     labelMedium =
       TextStyle(
-        fontFamily = SpaceMonoFontFamily,
+        fontFamily = numberFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 15.sp

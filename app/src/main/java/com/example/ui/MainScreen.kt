@@ -1,14 +1,17 @@
 package com.example.ui
 
+import android.app.Application
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,28 +23,49 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.UdmApplication
+import com.example.data.SecureCrypto
 import com.example.ui.browser.BrowserScreen
 import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.search.SearchScreen
@@ -50,6 +74,14 @@ import com.example.ui.theme.LocalUdmColors
 import com.example.ui.transfers.TransfersScreen
 import com.example.viewmodel.MainTab
 import com.example.viewmodel.UdmViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 
 @Composable
 fun MainScreen(
@@ -58,8 +90,26 @@ fun MainScreen(
 ) {
   val colors = LocalUdmColors.current
   val currentTab by viewModel.currentTab.collectAsStateWithLifecycle()
+  val settings by viewModel.settings.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
   val stateHolder = rememberSaveableStateHolder()
+
+  val bottomTabs =
+    remember(settings.enabledBottomTabsOrder, settings.assistantEnabled) {
+      val ordered =
+        settings.enabledBottomTabsOrder.split(',').mapNotNull { token ->
+          MainTab.entries.firstOrNull { it.name == token.trim() }
+        }.filter { it != MainTab.ASSISTANT || settings.assistantEnabled }.toMutableList()
+      if (MainTab.TRANSFERS !in ordered) ordered.add(0, MainTab.TRANSFERS)
+      if (MainTab.SETTINGS !in ordered) ordered.add(MainTab.SETTINGS)
+      ordered.distinct()
+    }
+
+  LaunchedEffect(bottomTabs, currentTab) {
+    if (currentTab !in bottomTabs) {
+      viewModel.selectMainTab(bottomTabs.firstOrNull() ?: MainTab.TRANSFERS)
+    }
+  }
 
   LaunchedEffect(Unit) {
     viewModel.snackbarMessages.collect { msg ->
@@ -73,6 +123,7 @@ fun MainScreen(
     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
     bottomBar = {
       UdmBottomBar(
+        tabs = bottomTabs,
         currentTab = currentTab,
         onSelectTab = { viewModel.selectMainTab(it) }
       )
@@ -85,7 +136,6 @@ fun MainScreen(
           .statusBarsPadding()
           .padding(innerPadding)
     ) {
-      // Preserve UI state of each tab across bottom-nav transitions without destroying WebViews or scroll states
       stateHolder.SaveableStateProvider(key = currentTab.route) {
         when (currentTab) {
           MainTab.TRANSFERS ->
@@ -101,6 +151,13 @@ fun MainScreen(
               onNavigateTab = { viewModel.selectMainTab(it) },
               onExitApp = onExitApp
             )
+          MainTab.FEEDS ->
+            FeedsTabScreen(viewModel = viewModel)
+          MainTab.ASSISTANT ->
+            AssistantTabScreen(
+              viewModel = viewModel,
+              onOpenSettings = { viewModel.selectMainTab(MainTab.SETTINGS) }
+            )
           MainTab.SETTINGS ->
             SettingsScreen(viewModel = viewModel)
         }
@@ -111,6 +168,7 @@ fun MainScreen(
 
 @Composable
 private fun UdmBottomBar(
+  tabs: List<MainTab>,
   currentTab: MainTab,
   onSelectTab: (MainTab) -> Unit
 ) {
@@ -124,38 +182,28 @@ private fun UdmBottomBar(
   ) {
     HorizontalDivider(color = colors.border, thickness = 1.dp)
     Row(
-      modifier = Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 8.dp),
+      modifier = Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 6.dp),
       horizontalArrangement = Arrangement.SpaceAround,
       verticalAlignment = Alignment.CenterVertically
     ) {
-      BottomNavItem(
-        tab = MainTab.TRANSFERS,
-        icon = UdmPixelIcons.Transfers,
-        selected = currentTab == MainTab.TRANSFERS,
-        onClick = { onSelectTab(MainTab.TRANSFERS) },
-        modifier = Modifier.weight(1f)
-      )
-      BottomNavItem(
-        tab = MainTab.SEARCH,
-        icon = UdmPixelIcons.Search,
-        selected = currentTab == MainTab.SEARCH,
-        onClick = { onSelectTab(MainTab.SEARCH) },
-        modifier = Modifier.weight(1f)
-      )
-      BottomNavItem(
-        tab = MainTab.BROWSER,
-        icon = UdmPixelIcons.Globe,
-        selected = currentTab == MainTab.BROWSER,
-        onClick = { onSelectTab(MainTab.BROWSER) },
-        modifier = Modifier.weight(1f)
-      )
-      BottomNavItem(
-        tab = MainTab.SETTINGS,
-        icon = UdmPixelIcons.Settings,
-        selected = currentTab == MainTab.SETTINGS,
-        onClick = { onSelectTab(MainTab.SETTINGS) },
-        modifier = Modifier.weight(1f)
-      )
+      tabs.forEach { tab ->
+        val icon =
+          when (tab) {
+            MainTab.TRANSFERS -> UdmPixelIcons.Transfers
+            MainTab.SEARCH -> UdmPixelIcons.Search
+            MainTab.BROWSER -> UdmPixelIcons.Globe
+            MainTab.FEEDS -> UdmPixelIcons.Feeds
+            MainTab.ASSISTANT -> Icons.Outlined.AutoAwesome
+            MainTab.SETTINGS -> UdmPixelIcons.Settings
+          }
+        BottomNavItem(
+          tab = tab,
+          icon = icon,
+          selected = currentTab == tab,
+          onClick = { onSelectTab(tab) },
+          modifier = Modifier.weight(1f)
+        )
+      }
     }
   }
 }
@@ -197,7 +245,7 @@ private fun BottomNavItem(
   ) {
     Box(
       modifier =
-        Modifier.width(58.dp)
+        Modifier.width(54.dp)
           .height(30.dp)
           .clip(RoundedCornerShape(12.dp))
           .background(pillBg),
@@ -219,5 +267,198 @@ private fun BottomNavItem(
       fontSize = 11.sp,
       maxLines = 1
     )
+  }
+}
+
+@Composable
+private fun FeedsTabScreen(viewModel: UdmViewModel) {
+  val colors = LocalUdmColors.current
+  val feeds by viewModel.feeds.collectAsStateWithLifecycle()
+  var feedTitle by remember { mutableStateOf("") }
+  var feedUrl by remember { mutableStateOf("") }
+  var feedRegex by remember { mutableStateOf("") }
+
+  LazyColumn(
+    modifier = Modifier.fillMaxSize().background(colors.background),
+    contentPadding = PaddingValues(16.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp)
+  ) {
+    item {
+      Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("Feeds", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary, fontWeight = FontWeight.Bold)
+        OutlinedButton(onClick = { viewModel.refreshAllFeedsNow() }, border = BorderStroke(1.dp, colors.border)) {
+          Text("Check now", color = colors.accent, fontSize = 13.sp)
+        }
+      }
+    }
+    item {
+      Surface(color = colors.card, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, colors.border), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Add RSS / Atom subscription", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+          OutlinedTextField(
+            value = feedTitle,
+            onValueChange = { feedTitle = it },
+            label = { Text("Title", color = colors.textSecondary) },
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = colors.accent, unfocusedBorderColor = colors.border),
+            modifier = Modifier.fillMaxWidth()
+          )
+          OutlinedTextField(
+            value = feedUrl,
+            onValueChange = { feedUrl = it },
+            label = { Text("Feed XML URL", color = colors.textSecondary) },
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = colors.accent, unfocusedBorderColor = colors.border),
+            modifier = Modifier.fillMaxWidth()
+          )
+          OutlinedTextField(
+            value = feedRegex,
+            onValueChange = { feedRegex = it },
+            label = { Text("Auto-download regex (optional)", color = colors.textSecondary) },
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = colors.accent, unfocusedBorderColor = colors.border),
+            modifier = Modifier.fillMaxWidth()
+          )
+          Button(
+            onClick = {
+              viewModel.addFeed(feedTitle, feedUrl, feedRegex)
+              feedTitle = ""; feedUrl = ""; feedRegex = ""
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+          ) { Text("Add feed") }
+        }
+      }
+    }
+    if (feeds.isEmpty()) {
+      item {
+        Text("No RSS/Atom feeds configured yet.", color = colors.textSecondary, style = MaterialTheme.typography.bodyMedium)
+      }
+    } else {
+      items(feeds, key = { it.id }) { f ->
+        Surface(color = colors.card, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colors.border), modifier = Modifier.fillMaxWidth()) {
+          Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(f.title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              Text(f.url, color = colors.textSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              Text("${f.lastItemCount} items · Rule: ${f.matchRegex.ifBlank { "All" }}", color = colors.downloadActivity, style = MaterialTheme.typography.labelSmall)
+            }
+            IconButton(onClick = { viewModel.deleteFeed(f.id) }) {
+              Icon(Icons.Default.Delete, contentDescription = "Delete feed", tint = colors.error)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AssistantTabScreen(
+  viewModel: UdmViewModel,
+  onOpenSettings: () -> Unit
+) {
+  val colors = LocalUdmColors.current
+  val app = LocalContext.current.applicationContext as UdmApplication
+  val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val scope = rememberCoroutineScope()
+  var prompt by remember { mutableStateOf("") }
+  var isSending by remember { mutableStateOf(false) }
+  val messages = remember { mutableStateListOf<Pair<String, String>>() }
+
+  val decryptedKey = remember(settings.assistantApiKeyEnc) { SecureCrypto.decrypt(settings.assistantApiKeyEnc) }
+
+  Column(modifier = Modifier.fillMaxSize().background(colors.background).padding(16.dp)) {
+    Text("Assistant", style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(6.dp))
+    if (settings.assistantEndpoint.isBlank()) {
+      Surface(color = colors.card, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colors.border), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("No endpoint configured", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+          Text("Add your OpenAI-compatible endpoint URL and Keystore-encrypted API key in Settings → Assistant.", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+          Button(
+            onClick = onOpenSettings,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+          ) { Text("Open Settings") }
+        }
+      }
+    } else {
+      LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(messages) { (role, text) ->
+          Surface(
+            color = if (role == "You") colors.accentContainer else colors.card,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth()
+          ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+              Text(role, style = MaterialTheme.typography.labelSmall, color = if (role == "You") colors.accent else colors.downloadActivity, fontWeight = FontWeight.Bold)
+              Spacer(Modifier.height(4.dp))
+              Text(text, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
+            }
+          }
+        }
+      }
+      Spacer(Modifier.height(8.dp))
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+          value = prompt,
+          onValueChange = { prompt = it },
+          placeholder = { Text("Ask endpoint...", color = colors.textSecondary) },
+          singleLine = true,
+          colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = colors.accent, unfocusedBorderColor = colors.border),
+          modifier = Modifier.weight(1f)
+        )
+        Button(
+          enabled = !isSending && prompt.isNotBlank(),
+          onClick = {
+            val q = prompt.trim()
+            prompt = ""
+            messages.add("You" to q)
+            isSending = true
+            scope.launch {
+              val reply =
+                withContext(Dispatchers.IO) {
+                  runCatching {
+                    val endpointUrl = settings.assistantEndpoint.trimEnd('/') + "/v1/chat/completions"
+                    val body =
+                      JSONObject()
+                        .put("model", "gpt-4o-mini")
+                        .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", q)))
+                        .toString()
+                        .toRequestBody("application/json".toMediaType())
+                    val req =
+                      Request.Builder()
+                        .url(endpointUrl)
+                        .post(body)
+                        .apply {
+                          if (decryptedKey.isNotBlank()) header("Authorization", "Bearer $decryptedKey")
+                        }
+                        .build()
+                    app.okHttpClient.newCall(req).execute().use { resp ->
+                      val raw = resp.body?.string().orEmpty()
+                      if (!resp.isSuccessful) "HTTP ${resp.code}: ${raw.take(180)}"
+                      else {
+                        JSONObject(raw)
+                          .optJSONArray("choices")
+                          ?.optJSONObject(0)
+                          ?.optJSONObject("message")
+                          ?.optString("content")
+                          ?.ifBlank { raw }
+                          ?: raw
+                      }
+                    }
+                  }.getOrElse { it.message ?: "Request failed" }
+                }
+              messages.add("Assistant" to reply)
+              isSending = false
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+        ) {
+          if (isSending) CircularProgressIndicator(color = colors.onAccent, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+          else Text("Send")
+        }
+      }
+    }
   }
 }

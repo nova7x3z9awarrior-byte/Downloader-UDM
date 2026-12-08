@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -33,6 +34,12 @@ class MainActivity : ComponentActivity() {
 
     setContent {
       val settings by viewModel.settings.collectAsStateWithLifecycle()
+      val app = application as UdmApplication
+      LaunchedEffect(Unit) {
+        app.httpDownloadEngine.closeWhenDoneEvents.collect {
+          finishAndRemoveTask()
+        }
+      }
       UdmTheme(
         themeMode = settings.themeMode,
         accentPreset = settings.accentPreset,

@@ -1,6 +1,8 @@
 package com.example.service
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -24,8 +26,26 @@ class FeedSyncWorker(
   override suspend fun doWork(): Result {
     val app = applicationContext as? UdmApplication ?: return Result.success()
     val settings = app.settingsStore.settingsFlow.first()
-    val feeds = app.database.feedDao().getEnabled()
 
+    // Check yt-dlp release daily when Keep video sites working is ON
+    if (settings.keepVideoSitesWorking) {
+      val cm = applicationContext.getSystemService(ConnectivityManager::class.java)
+      val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+      val isUnmetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true ||
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+      if (isUnmetered || settings.updateVideoHelperOnMobile) {
+        val stale = System.currentTimeMillis() - settings.ytDlpLastCheckedAt > 20L * 3600L * 1000L
+        if (stale) {
+          app.videoExtractorEngine.fetchLatestYtDlpRelease().onSuccess { version ->
+            app.settingsStore.update {
+              it.copy(ytDlpVersion = version, ytDlpLastCheckedAt = System.currentTimeMillis())
+            }
+          }
+        }
+      }
+    }
+
+    val feeds = app.database.feedDao().getEnabled()
     feeds.forEach { feed ->
       val newItems = app.feedAndSubtitleEngine.refreshFeed(feed)
       newItems.forEach { item ->
@@ -48,7 +68,7 @@ class FeedSyncWorker(
         app.database.feedItemDao().markDownloaded(item.guid)
         if (!settings.globalPausedAll && kind != TransferKind.TORRENT) {
           DownloadForegroundService.ensureStarted(applicationContext)
-          app.httpDownloadEngine.startOrResume(entity, settings)
+          app.httpDownloadEngine.enqueueAndStart(entity, settings)
         }
       }
     }

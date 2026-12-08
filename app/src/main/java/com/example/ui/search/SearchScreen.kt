@@ -74,6 +74,7 @@ fun SearchScreen(
   val searchState by viewModel.searchState.collectAsStateWithLifecycle()
   val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
   val sources by viewModel.searchSources.collectAsStateWithLifecycle()
+  val settings by viewModel.settings.collectAsStateWithLifecycle()
 
   var isBoxFocused by remember { mutableStateOf(false) }
   var showFilterDialog by remember { mutableStateOf(false) }
@@ -343,7 +344,12 @@ fun SearchScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
       ) {
         items(filteredResults, key = { it.id }, contentType = { "search_result" }) { item ->
-          SearchResultCard(item = item, onAdd = { viewModel.addSearchResult(item) })
+          SearchResultCard(
+            item = item,
+            maxLines = if (settings.searchResultNameLines >= 100) Int.MAX_VALUE else settings.searchResultNameLines.coerceIn(1, 3),
+            warnRisky = settings.warnRiskySources,
+            onAdd = { viewModel.addSearchResult(item) }
+          )
         }
       }
     }
@@ -415,6 +421,8 @@ fun SearchScreen(
 @Composable
 private fun SearchResultCard(
   item: SearchResultItem,
+  maxLines: Int,
+  warnRisky: Boolean,
   onAdd: () -> Unit
 ) {
   val colors = LocalUdmColors.current
@@ -434,7 +442,7 @@ private fun SearchResultCard(
           style = MaterialTheme.typography.titleSmall,
           color = colors.textPrimary,
           fontWeight = FontWeight.SemiBold,
-          maxLines = 2,
+          maxLines = maxLines,
           overflow = TextOverflow.Ellipsis
         )
         Spacer(Modifier.height(6.dp))
@@ -449,6 +457,20 @@ private fun SearchResultCard(
               color = colors.downloadActivity,
               modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
             )
+          }
+          if (item.isUnsafeSource && warnRisky) {
+            Surface(
+              color = colors.warningSurface,
+              shape = RoundedCornerShape(6.dp),
+              border = BorderStroke(1.dp, colors.warningBorder)
+            ) {
+              Text(
+                "Unsafe",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.warning,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+              )
+            }
           }
           Text(
             FormatUtils.formatBytes(item.sizeBytes),

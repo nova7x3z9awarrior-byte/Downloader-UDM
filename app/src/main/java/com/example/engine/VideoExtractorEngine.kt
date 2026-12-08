@@ -3,6 +3,7 @@ package com.example.engine
 import java.net.URI
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 data class ExtractedMediaFormat(
   val id: String,
@@ -25,8 +26,8 @@ data class ExtractionResult(
 )
 
 /**
- * Real network media link classifier & HTML/OpenGraph/JSON stream extractor.
- * Extracts genuine playable video/audio/HLS/DASH URLs reported by target pages.
+ * Real network media link classifier, HTML/OpenGraph/JSON stream extractor,
+ * and GitHub yt-dlp release version checker.
  */
 class VideoExtractorEngine(
   private val client: OkHttpClient,
@@ -49,6 +50,22 @@ class VideoExtractorEngine(
       lower.contains("twitch.tv/") ||
       lower.contains("archive.org/details/")
   }
+
+  fun fetchLatestYtDlpRelease(): Result<String> =
+    runCatching {
+      val req =
+        Request.Builder()
+          .url("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+          .header("User-Agent", "UDM/1.5")
+          .header("Accept", "application/vnd.github+json")
+          .build()
+      client.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+        val body = resp.body?.string() ?: error("Empty response")
+        val tag = JSONObject(body).optString("tag_name").trim()
+        tag.takeIf { it.isNotBlank() } ?: error("No release tag found")
+      }
+    }
 
   fun extract(url: String, userAgent: String = DEFAULT_UA): ExtractionResult {
     // 1. Direct HLS/DASH manifest
@@ -116,7 +133,6 @@ class VideoExtractorEngine(
 
     val found = linkedMapOf<String, ExtractedMediaFormat>()
 
-    // og:video / og:video:url / og:audio
     val ogMatches =
       Regex(
         "<meta[^>]+(?:property|name)=[\"'](?:og:video(?::url|:secure_url)?|og:audio(?::url)?|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']",
@@ -127,7 +143,6 @@ class VideoExtractorEngine(
       addCandidate(found, mediaUrl, "Extracted Stream")
     }
 
-    // <video src=...> / <audio src=...> / <source src=...>
     val tagMatches =
       Regex("<(?:video|audio|source)[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
         .findAll(html)
@@ -136,7 +151,6 @@ class VideoExtractorEngine(
       addCandidate(found, mediaUrl, "HTML5 Media")
     }
 
-    // Embedded direct media / HLS / DASH URLs inside page JSON configs
     val jsonMediaMatches =
       Regex("(https?:\\\\?/\\\\?/[^\"'\\s<>]+?\\.(?:mp4|webm|m3u8|mpd|mp3|m4a)(?:\\?[^\"'\\s<>]*)?)", RegexOption.IGNORE_CASE)
         .findAll(html)

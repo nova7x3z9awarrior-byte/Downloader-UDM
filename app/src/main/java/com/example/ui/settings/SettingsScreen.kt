@@ -97,14 +97,15 @@ fun SettingsScreen(
   val feeds by viewModel.feeds.collectAsStateWithLifecycle()
   val watches by viewModel.watches.collectAsStateWithLifecycle()
 
-  var activeSubScreen by remember { mutableStateOf<SettingsDest?>(null) }
+  var subStack by remember { mutableStateOf<List<SettingsDest>>(emptyList()) }
   var searchQuery by remember { mutableStateOf("") }
 
-  if (activeSubScreen != null) {
+  if (subStack.isNotEmpty()) {
     SettingsSubScreenHost(
-      dest = activeSubScreen!!,
+      dest = subStack.last(),
       viewModel = viewModel,
-      onBack = { activeSubScreen = null }
+      onNavigate = { next -> subStack = subStack + next },
+      onBack = { subStack = subStack.dropLast(1) }
     )
     return
   }
@@ -124,7 +125,7 @@ fun SettingsScreen(
         SettingsRowDef(SettingsDest.STATS, "App", Icons.Outlined.GridView, "Stats", "Your downloads, by...", "analytics data"),
         SettingsRowDef(SettingsDest.TIPS, "App", Icons.Outlined.TipsAndUpdates, "Tips", "Guides to what UDM...", "help guide"),
         // General
-        SettingsRowDef(SettingsDest.APPEARANCE, "General", Icons.Outlined.Palette, "Appearance", "${settings.themeMode.label} · ${settings.accentPreset.label}", "oled dim light theme accent font"),
+        SettingsRowDef(SettingsDest.APPEARANCE, "General", Icons.Outlined.Palette, "Appearance", "${settings.themeMode.label} · ${settings.accentPreset.label}", "oled dim light system theme accent font"),
         SettingsRowDef(SettingsDest.ASSISTANT, "General", Icons.Outlined.AutoAwesome, "Assistant", if (settings.assistantEnabled) "Experimental · On" else "Experimental · Off", "ai key"),
         SettingsRowDef(
           SettingsDest.BROWSER,
@@ -132,12 +133,12 @@ fun SettingsScreen(
           Icons.Outlined.Public,
           "Browser",
           when {
-            settings.adBlockEnabled && settings.blockPopupAds -> "Ads & pop-ups blocked"
+            settings.adBlockEnabled && settings.popupPolicy != "ALLOW" -> "Ads & pop-ups blocked"
             settings.adBlockEnabled -> "Ad blocking on"
-            settings.blockPopupAds -> "Pop-ups blocked"
+            settings.popupPolicy != "ALLOW" -> "Pop-ups: ${settings.popupPolicy.lowercase()}"
             else -> "Blocking off"
           },
-          "filter lists popup adblock search engine text size pull to refresh"
+          "filter lists popup adblock search engine text size dark pages pull to refresh"
         ),
         SettingsRowDef(SettingsDest.NOTIFICATIONS, "General", Icons.Outlined.Notifications, "Notifications", if (settings.notificationsEnabled) "On" else "Off", "alerts"),
         SettingsRowDef(SettingsDest.BACKUP, "General", Icons.Outlined.Upload, "Backup and restore", "Settings and downl...", "export import json"),
@@ -146,8 +147,8 @@ fun SettingsScreen(
         SettingsRowDef(SettingsDest.AUTO_DOWNLOAD, "Finding things", Icons.Outlined.RssFeed, "Auto-download", if (feeds.isEmpty()) "Off" else "${feeds.size} feeds", "rss atom feed rules"),
         SettingsRowDef(SettingsDest.SUBTITLES, "Finding things", Icons.Outlined.Subtitles, "Subtitles", "On", "opensubtitles language srt"),
         // Transfers
-        SettingsRowDef(SettingsDest.ADDING_FINISHING, "Transfers", Icons.Outlined.CreateNewFolder, "Adding and finishing", "${settings.partsCount} parts", "multipart chunks"),
-        SettingsRowDef(SettingsDest.VIDEO_SITES, "Transfers", Icons.Outlined.Videocam, "Video sites", "Video · ${settings.videoDefaultQuality}", "youtube instagram audio"),
+        SettingsRowDef(SettingsDest.ADDING_FINISHING, "Transfers", Icons.Outlined.CreateNewFolder, "Adding and finishing", "${settings.partsCount} parts · ${settings.videoStreamChunks} chunks", "multipart chunks retry close"),
+        SettingsRowDef(SettingsDest.VIDEO_SITES, "Transfers", Icons.Outlined.Videocam, "Video sites", "${settings.videoSaveAs} · ${settings.videoDefaultQuality}", "youtube instagram audio yt-dlp"),
         SettingsRowDef(SettingsDest.DEBRID, "Transfers", Icons.Outlined.CloudQueue, "Debrid services", if (debridActive) "Connected" else "Off", "real-debrid torbox alldebrid"),
         SettingsRowDef(SettingsDest.SPEED_SHARING, "Transfers", Icons.Outlined.Speed, "Speed and sharing", speedSummary, "limit concurrent"),
         SettingsRowDef(SettingsDest.STORAGE, "Transfers", Icons.Outlined.FolderOpen, "Storage", settings.storageDisplayPath, "saf folder directory"),
@@ -313,7 +314,7 @@ fun SettingsScreen(
                   onClick = {
                     keyboard?.hide()
                     searchQuery = ""
-                    activeSubScreen = row.dest
+                    subStack = listOf(row.dest)
                   }
                 )
                 if (idx < rows.lastIndex) {

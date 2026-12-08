@@ -32,10 +32,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,7 +64,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,8 +80,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.DownloadEntity
+import com.example.data.TransferKind
+import com.example.data.TransferLayoutStyle
 import com.example.data.TransferStatus
 import com.example.engine.FormatUtils
+import com.example.engine.TransferLiveProgress
 import com.example.ui.icons.UdmBrandLogo
 import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.theme.LocalUdmColors
@@ -92,8 +96,6 @@ import com.example.viewmodel.TransferSort
 import com.example.viewmodel.UdmViewModel
 import com.example.viewmodel.matchesFilter
 import java.io.File
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun TransfersScreen(
@@ -103,9 +105,10 @@ fun TransfersScreen(
 ) {
   val colors = LocalUdmColors.current
   val context = LocalContext.current
-  val coroutineScope = rememberCoroutineScope()
   val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+  val liveProgressMap by viewModel.liveProgress.collectAsStateWithLifecycle()
   val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val searchSources by viewModel.searchSources.collectAsStateWithLifecycle()
   val currentFilter by viewModel.transferFilter.collectAsStateWithLifecycle()
   val currentSort by viewModel.transferSort.collectAsStateWithLifecycle()
   val clipboardLink by viewModel.clipboardLink.collectAsStateWithLifecycle()
@@ -427,6 +430,7 @@ fun TransfersScreen(
           }
           Spacer(Modifier.height(16.dp))
 
+          val enabledSrcCount = remember(searchSources) { searchSources.count { it.enabled }.coerceAtLeast(1) }
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -434,7 +438,7 @@ fun TransfersScreen(
             DiscoveryCard(
               icon = UdmPixelIcons.Search,
               title = "Search",
-              subtitle = "6 sources at once",
+              subtitle = "$enabledSrcCount sources at once",
               onClick = { onNavigateTab(MainTab.SEARCH) },
               modifier = Modifier.weight(1f).testTag("discovery_search_card")
             )
@@ -502,6 +506,42 @@ fun TransfersScreen(
           }
         }
 
+        // Optional Speed Totals banner
+        if (settings.showSpeedTotals) {
+          val totalDlSpeed = liveProgressMap.values.sumOf { it.speedBytesPerSec }
+          val activeCount = downloads.count { it.status.isActive }
+          Surface(
+            color = colors.card,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Text(
+                "↓ ${FormatUtils.formatSpeed(totalDlSpeed)} · $activeCount active",
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = SpaceMonoFontFamily),
+                color = colors.downloadActivity,
+                fontWeight = FontWeight.SemiBold
+              )
+              Text(
+                if (activeCount > 0) "Pause all" else "Resume all",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.accent,
+                modifier =
+                  Modifier.clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                      if (activeCount > 0) viewModel.pauseAll() else viewModel.resumeAll()
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+              )
+            }
+          }
+        }
+
         // Active / Completed Transfers list
         LazyColumn(
           modifier = Modifier.fillMaxSize(),
@@ -513,34 +553,52 @@ fun TransfersScreen(
             key = { it.id },
             contentType = { "transfer_card" }
           ) { item ->
+            val live = liveProgressMap[item.id]
             val dismissState =
               rememberSwipeToDismissBoxState(
                 confirmValueChange = { valState ->
-                  if (valState == SwipeToDismissBoxValue.EndToStart) {
-                    viewModel.removeTransfer(item, deleteFile = false)
-                    true
-                  } else false
+                  if (!settings.swipeActionsEnabled) return@rememberSwipeToDismissBoxState false
+                  when (valState) {
+                    SwipeToDismissBoxValue.EndToStart -> {
+                      viewModel.removeTransfer(item, deleteFile = false)
+                      true
+                    }
+                    SwipeToDismissBoxValue.StartToEnd -> {
+                      viewModel.togglePauseResume(item)
+                      false
+                    }
+                    else -> false
+                  }
                 }
               )
             SwipeToDismissBox(
               state = dismissState,
               backgroundContent = {
+                val isPauseSwipe = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd
                 Box(
                   modifier =
                     Modifier.fillMaxSize()
                       .clip(RoundedCornerShape(14.dp))
-                      .background(colors.error.copy(alpha = 0.2f))
+                      .background(if (isPauseSwipe) colors.accentContainer else colors.error.copy(alpha = 0.2f))
                       .padding(horizontal = 20.dp),
-                  contentAlignment = Alignment.CenterEnd
+                  contentAlignment = if (isPauseSwipe) Alignment.CenterStart else Alignment.CenterEnd
                 ) {
-                  Text("Remove", color = colors.error, fontWeight = FontWeight.SemiBold)
+                  Text(
+                    text = if (isPauseSwipe) (if (item.status.isActive) "Pause" else "Resume") else "Remove",
+                    color = if (isPauseSwipe) colors.accent else colors.error,
+                    fontWeight = FontWeight.SemiBold
+                  )
                 }
               },
-              enableDismissFromStartToEnd = false
+              enableDismissFromStartToEnd = settings.swipeActionsEnabled,
+              enableDismissFromEndToStart = settings.swipeActionsEnabled
             ) {
               TransferCard(
                 item = item,
+                live = live,
+                layoutStyle = settings.transferLayoutStyle,
                 nameLines = settings.transferNameLines,
+                showFileTypeIcon = settings.showFileTypeIcons,
                 onTogglePauseResume = { viewModel.togglePauseResume(item) },
                 onOpen = {
                   viewModel.openDownloadedFile(item)?.let { intent ->
@@ -572,10 +630,7 @@ fun TransfersScreen(
                 },
                 onProperties = { propertiesTarget = item },
                 onRemove = { del ->
-                  coroutineScope.launch {
-                    delay(120)
-                    viewModel.removeTransfer(item, deleteFile = del)
-                  }
+                  viewModel.removeTransfer(item, deleteFile = del)
                 }
               )
             }
@@ -715,7 +770,10 @@ private fun DiscoveryCard(
 @Composable
 private fun TransferCard(
   item: DownloadEntity,
+  live: TransferLiveProgress?,
+  layoutStyle: TransferLayoutStyle,
   nameLines: Int,
+  showFileTypeIcon: Boolean,
   onTogglePauseResume: () -> Unit,
   onOpen: () -> Unit,
   onShare: () -> Unit,
@@ -731,29 +789,40 @@ private fun TransferCard(
   val colors = LocalUdmColors.current
   var menuExpanded by remember { mutableStateOf(false) }
 
+  val effectiveStatus = live?.status ?: item.status
+  val effectiveDownloaded = live?.downloadedBytes ?: item.downloadedBytes
+  val effectiveTotal = live?.totalBytes ?: item.totalBytes
+  val effectiveSpeed = live?.speedBytesPerSec ?: item.speedBytesPerSec
+  val effectiveEta = live?.etaSeconds ?: item.etaSeconds
+
   val progress =
-    if (item.totalBytes > 0L) (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
-    else if (item.status.isCompleted) 1f else 0f
+    if (effectiveTotal > 0L) (effectiveDownloaded.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 1f)
+    else if (effectiveStatus.isCompleted) 1f else 0f
   val pctInt = (progress * 100f).toInt()
 
   val barColor =
     when {
-      item.status.isCompleted -> colors.success
-      item.status == TransferStatus.ERROR || item.status == TransferStatus.NEEDS_LINK -> colors.error
-      item.status == TransferStatus.PAUSED -> colors.textSecondary
+      effectiveStatus.isCompleted -> colors.success
+      effectiveStatus == TransferStatus.ERROR || effectiveStatus == TransferStatus.NEEDS_LINK -> colors.error
+      effectiveStatus == TransferStatus.PAUSED -> colors.textSecondary
       else -> colors.downloadActivity
     }
 
   val statusLine =
     when {
-      item.status.isCompleted ->
-        "${FormatUtils.formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • ${item.status.label}"
-      item.status == TransferStatus.ERROR || item.status == TransferStatus.NEEDS_LINK ->
-        "${item.status.label}: ${item.errorMessage.ifBlank { "Tap menu to retry or refresh link" }}"
-      item.status == TransferStatus.DOWNLOADING ->
-        "${FormatUtils.formatBytes(item.downloadedBytes)} / ${FormatUtils.formatBytes(item.totalBytes)} ($pctInt%) • ${FormatUtils.formatSpeed(item.speedBytesPerSec)} • ${FormatUtils.formatEta(item.etaSeconds)}"
+      effectiveStatus.isCompleted ->
+        "${FormatUtils.formatBytes(effectiveTotal.coerceAtLeast(effectiveDownloaded))} • ${effectiveStatus.label}"
+      effectiveStatus == TransferStatus.ERROR || effectiveStatus == TransferStatus.NEEDS_LINK ->
+        "${effectiveStatus.label}: ${item.errorMessage.ifBlank { "Tap menu to retry or refresh link" }}"
+      effectiveStatus == TransferStatus.DOWNLOADING ->
+        "${FormatUtils.formatBytes(effectiveDownloaded)} / ${FormatUtils.formatBytes(effectiveTotal)} ($pctInt%) • ${FormatUtils.formatSpeed(effectiveSpeed)} • ${FormatUtils.formatEta(effectiveEta)}"
       else ->
-        "${item.status.label} • ${FormatUtils.formatBytes(item.downloadedBytes)} / ${FormatUtils.formatBytes(item.totalBytes)}"
+        "${effectiveStatus.label} • ${FormatUtils.formatBytes(effectiveDownloaded)} / ${FormatUtils.formatBytes(effectiveTotal)}"
+    }
+
+  val sourceHost =
+    remember(item.sourcePageUrl, item.url) {
+      runCatching { Uri.parse(item.sourcePageUrl.ifBlank { item.url }).host.orEmpty() }.getOrDefault("")
     }
 
   Surface(
@@ -764,47 +833,63 @@ private fun TransferCard(
       Modifier.fillMaxWidth()
         .clip(RoundedCornerShape(14.dp))
         .clickable {
-          if (item.status.isCompleted) onOpen() else onTogglePauseResume()
+          if (effectiveStatus.isCompleted) onOpen() else onTogglePauseResume()
         }
         .testTag("transfer_item_${item.id}")
   ) {
-    Column(modifier = Modifier.padding(14.dp)) {
+    Column(modifier = Modifier.padding(if (layoutStyle == TransferLayoutStyle.MINIMAL) 11.dp else 14.dp)) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Surface(
-              color = colors.raised,
-              shape = RoundedCornerShape(6.dp),
-              border = BorderStroke(1.dp, colors.border)
-            ) {
-              Text(
-                item.kind.name,
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.downloadActivity,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-              )
+        if (showFileTypeIcon) {
+          val kindIcon =
+            when (item.kind) {
+              TransferKind.VIDEO, TransferKind.HLS, TransferKind.DASH -> Icons.Default.VideoFile
+              TransferKind.AUDIO -> Icons.Default.AudioFile
+              TransferKind.TORRENT -> UdmPixelIcons.TorrentFile
+              TransferKind.DIRECT -> UdmPixelIcons.DownloadArrow
             }
-            Spacer(Modifier.width(8.dp))
+          Surface(
+            color = colors.raised,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.size(32.dp)
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Icon(kindIcon, contentDescription = null, tint = colors.downloadActivity, modifier = Modifier.size(16.dp))
+            }
+          }
+          Spacer(Modifier.width(10.dp))
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            item.title,
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.textPrimary,
+            maxLines = if (nameLines >= 100) Int.MAX_VALUE else nameLines.coerceIn(1, 3),
+            overflow = TextOverflow.Ellipsis,
+            fontWeight = FontWeight.SemiBold
+          )
+          if (layoutStyle == TransferLayoutStyle.DETAILED && sourceHost.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
             Text(
-              item.title,
-              style = MaterialTheme.typography.titleSmall,
-              color = colors.textPrimary,
-              maxLines = nameLines.coerceIn(1, 3),
-              overflow = TextOverflow.Ellipsis,
-              fontWeight = FontWeight.SemiBold
+              "$sourceHost · ${item.kind.name} · ${item.partsCount} parts",
+              style = MaterialTheme.typography.labelSmall,
+              color = colors.textSecondary,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis
             )
           }
         }
 
-        if (!item.status.isCompleted) {
+        if (!effectiveStatus.isCompleted) {
           IconButton(onClick = onTogglePauseResume, modifier = Modifier.size(44.dp)) {
             Icon(
-              imageVector = if (item.status.isActive) Icons.Default.Pause else Icons.Default.PlayArrow,
-              contentDescription = if (item.status.isActive) "Pause" else "Resume",
-              tint = if (item.status.isActive) colors.downloadActivity else colors.accent
+              imageVector = if (effectiveStatus.isActive) Icons.Default.Pause else Icons.Default.PlayArrow,
+              contentDescription = if (effectiveStatus.isActive) "Pause" else "Resume",
+              tint = if (effectiveStatus.isActive) colors.downloadActivity else colors.accent
             )
           }
         }
@@ -818,7 +903,7 @@ private fun TransferCard(
             onDismissRequest = { menuExpanded = false },
             containerColor = colors.raised
           ) {
-            if (item.status.isCompleted) {
+            if (effectiveStatus.isCompleted) {
               DropdownMenuItem(text = { Text("Open", color = colors.textPrimary) }, onClick = { menuExpanded = false; onOpen() })
               DropdownMenuItem(text = { Text("Share", color = colors.textPrimary) }, onClick = { menuExpanded = false; onShare() })
               DropdownMenuItem(text = { Text("Open folder", color = colors.textPrimary) }, onClick = { menuExpanded = false; onOpenFolder() })
@@ -830,9 +915,8 @@ private fun TransferCard(
               DropdownMenuItem(text = { Text("Remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(false) })
               DropdownMenuItem(text = { Text("Delete file & remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(true) })
             } else {
-              // Active / paused / failed UDM menu
               DropdownMenuItem(
-                text = { Text(if (item.status.isActive) "Pause" else "Resume", color = colors.accent) },
+                text = { Text(if (effectiveStatus.isActive) "Pause" else "Resume", color = colors.accent) },
                 onClick = { menuExpanded = false; onTogglePauseResume() }
               )
               DropdownMenuItem(text = { Text("Restart", color = colors.textPrimary) }, onClick = { menuExpanded = false; onRedownload() })
@@ -848,9 +932,9 @@ private fun TransferCard(
         }
       }
 
-      Spacer(Modifier.height(10.dp))
-      if (item.status == TransferStatus.RESOLVING ||
-        (item.status == TransferStatus.DOWNLOADING && item.totalBytes <= 0L)) {
+      Spacer(Modifier.height(8.dp))
+      if (effectiveStatus == TransferStatus.RESOLVING ||
+        (effectiveStatus == TransferStatus.DOWNLOADING && effectiveTotal <= 0L)) {
         LinearProgressIndicator(
           color = barColor,
           trackColor = colors.raised,
@@ -864,14 +948,16 @@ private fun TransferCard(
           modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp))
         )
       }
-      Spacer(Modifier.height(8.dp))
-      Text(
-        statusLine,
-        style = MaterialTheme.typography.labelMedium.copy(fontFamily = SpaceMonoFontFamily),
-        color = if (item.status == TransferStatus.ERROR) colors.error else colors.textSecondary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis
-      )
+      if (layoutStyle != TransferLayoutStyle.MINIMAL || effectiveStatus == TransferStatus.ERROR) {
+        Spacer(Modifier.height(7.dp))
+        Text(
+          statusLine,
+          style = MaterialTheme.typography.labelMedium.copy(fontFamily = SpaceMonoFontFamily),
+          color = if (effectiveStatus == TransferStatus.ERROR) colors.error else colors.textSecondary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis
+        )
+      }
     }
   }
 }

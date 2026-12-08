@@ -1,6 +1,7 @@
 package com.example.ui.theme
 
 import android.app.Activity
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -32,7 +33,8 @@ fun UdmTheme(
   fontStylePreset: FontStylePreset = FontStylePreset.DEFAULT,
   content: @Composable () -> Unit
 ) {
-  val colors = buildUdmColors(themeMode, accentPreset)
+  val systemDark = isSystemInDarkTheme()
+  val colors = buildUdmColors(themeMode, accentPreset, systemDark)
   val m3Scheme =
     if (colors.isDark) {
       darkColorScheme(

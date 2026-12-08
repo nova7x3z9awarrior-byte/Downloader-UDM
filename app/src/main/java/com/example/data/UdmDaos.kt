@@ -33,6 +33,16 @@ interface DownloadDao {
   @Query("UPDATE downloads SET downloadedBytes = :downloaded, totalBytes = :total, speedBytesPerSec = :speed, etaSeconds = :eta, status = :status WHERE id = :id")
   suspend fun updateProgress(id: String, downloaded: Long, total: Long, speed: Long, eta: Long, status: TransferStatus)
 
+  @Query("UPDATE downloads SET status = :status, retryCount = :retryCount, errorMessage = :errorMessage, isPausedByRule = :byRule, pausedReason = :reason, speedBytesPerSec = 0, etaSeconds = -1 WHERE id = :id")
+  suspend fun updateRetryState(
+    id: String,
+    status: TransferStatus,
+    retryCount: Int,
+    errorMessage: String,
+    byRule: Boolean,
+    reason: String
+  )
+
   @Query("DELETE FROM downloads WHERE id = :id")
   suspend fun deleteById(id: String)
 
@@ -96,11 +106,14 @@ interface RecentSearchDao {
 
 @Dao
 interface SearchSourceDao {
-  @Query("SELECT * FROM search_sources ORDER BY isBuiltIn DESC, name ASC")
+  @Query("SELECT * FROM search_sources ORDER BY sortOrder ASC, isBuiltIn DESC, name ASC")
   fun observeAll(): Flow<List<SearchSourceEntity>>
 
-  @Query("SELECT * FROM search_sources WHERE enabled = 1")
+  @Query("SELECT * FROM search_sources WHERE enabled = 1 ORDER BY sortOrder ASC, name ASC")
   suspend fun getEnabled(): List<SearchSourceEntity>
+
+  @Query("SELECT * FROM search_sources ORDER BY sortOrder ASC, name ASC")
+  suspend fun getAllOnce(): List<SearchSourceEntity>
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertAll(items: List<SearchSourceEntity>)
@@ -114,10 +127,10 @@ interface SearchSourceDao {
 
 @Dao
 interface FilterListDao {
-  @Query("SELECT * FROM filter_lists ORDER BY isBuiltIn DESC, name ASC")
+  @Query("SELECT * FROM filter_lists ORDER BY sortOrder ASC, isBuiltIn DESC, name ASC")
   fun observeAll(): Flow<List<FilterListEntity>>
 
-  @Query("SELECT * FROM filter_lists")
+  @Query("SELECT * FROM filter_lists ORDER BY sortOrder ASC, isBuiltIn DESC, name ASC")
   suspend fun getAllOnce(): List<FilterListEntity>
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -134,6 +147,9 @@ interface FilterListDao {
 interface SiteRuleDao {
   @Query("SELECT * FROM site_rules ORDER BY updatedAt DESC")
   fun observeAll(): Flow<List<SiteRuleEntity>>
+
+  @Query("SELECT * FROM site_rules")
+  suspend fun getAllOnce(): List<SiteRuleEntity>
 
   @Query("SELECT * FROM site_rules WHERE host = :host LIMIT 1")
   suspend fun getForHost(host: String): SiteRuleEntity?
@@ -214,5 +230,32 @@ interface BrowserTabDao {
   suspend fun saveTabs(tabs: List<BrowserTabEntity>)
 
   @Query("DELETE FROM browser_tabs")
+  suspend fun clearAll()
+}
+
+@Dao
+interface StatsDao {
+  @Query("SELECT * FROM stats_daily ORDER BY dayKey ASC")
+  fun observeAll(): Flow<List<StatsDailyEntity>>
+
+  @Query("SELECT * FROM stats_daily WHERE dayKey = :dayKey LIMIT 1")
+  suspend fun getDay(dayKey: String): StatsDailyEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(item: StatsDailyEntity)
+
+  @Query("DELETE FROM stats_daily")
+  suspend fun clearAll()
+}
+
+@Dao
+interface BlockedPopupDao {
+  @Query("SELECT * FROM blocked_popups ORDER BY blockedAt DESC LIMIT 100")
+  fun observeRecent(): Flow<List<BlockedPopupLogEntity>>
+
+  @Insert
+  suspend fun insert(item: BlockedPopupLogEntity)
+
+  @Query("DELETE FROM blocked_popups")
   suspend fun clearAll()
 }

@@ -54,7 +54,7 @@ data class DownloadEntity(
   val etaSeconds: Long = -1L,
   val peersCount: Int = 0,
   val seedsCount: Int = 0,
-  val partsCount: Int = 4,
+  val partsCount: Int = 8,
   val supportsRange: Boolean = false,
   val eTag: String = "",
   val lastModified: String = "",
@@ -66,6 +66,7 @@ data class DownloadEntity(
   val pausedReason: String = "",
   val scheduledWindow: String = "",
   val priority: Int = 0,
+  val retryCount: Int = 0,
   val createdAt: Long = System.currentTimeMillis(),
   val completedAt: Long = 0L
 )
@@ -101,11 +102,16 @@ data class SearchSourceEntity(
   val name: String,
   val categorySupport: String,
   val endpointUrl: String,
-  val kind: String, // "ARCHIVE", "YTS", "EZTV", "TORRENTS_CSV", "NYAA_RSS", "SOLID", "TORZNAB"
+  val kind: String, // "ARCHIVE", "YTS", "EZTV", "TORRENTS_CSV", "NYAA_RSS", "GUTENDEX", "LIBRIVOX", "HTML_INDEX", "TORZNAB"
   val enabled: Boolean = true,
   val isBuiltIn: Boolean = true,
   val lastStatus: String = "Ready",
-  val lastLatencyMs: Long = 0L
+  val lastLatencyMs: Long = 0L,
+  val subtitle: String = "",
+  val monogram: String = "",
+  val isUnsafe: Boolean = false,
+  val isAdult: Boolean = false,
+  val sortOrder: Int = 0
 )
 
 @Entity(tableName = "filter_lists")
@@ -119,7 +125,10 @@ data class FilterListEntity(
   val isBuiltIn: Boolean = true,
   val ruleCount: Int = 0,
   val lastUpdated: Long = 0L,
-  val status: String = "Active"
+  val status: String = "Active",
+  val eTag: String = "",
+  val lastModified: String = "",
+  val sortOrder: Int = 0
 )
 
 @Entity(tableName = "site_rules")
@@ -184,4 +193,24 @@ data class BrowserTabEntity(
   val sortOrder: Int,
   val isIncognito: Boolean = false,
   val isActive: Boolean = false
+)
+
+@Entity(tableName = "stats_daily")
+data class StatsDailyEntity(
+  @PrimaryKey val dayKey: String, // yyyy-MM-dd
+  val downloadedBytes: Long = 0L,
+  val uploadedBytes: Long = 0L,
+  val mobileBytes: Long = 0L,
+  val activeSeconds: Long = 0L,
+  val finishedCount: Int = 0,
+  val failedCount: Int = 0
+)
+
+@Entity(tableName = "blocked_popups", indices = [Index(value = ["blockedAt"])])
+data class BlockedPopupLogEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val sourceHost: String,
+  val targetUrl: String,
+  val reason: String,
+  val blockedAt: Long = System.currentTimeMillis()
 )

@@ -18,7 +18,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
     CoroutineScope(Dispatchers.IO).launch {
       try {
         val settings = app.settingsStore.settingsFlow.first()
-        if (!settings.globalPausedAll) {
+        if (settings.resumeAfterRestart && !settings.globalPausedAll) {
           val downloads = app.database.downloadDao().getAllOnce()
           val recoverable =
             downloads.filter {
@@ -26,9 +26,7 @@ class BootRecoveryReceiver : BroadcastReceiver() {
             }
           if (recoverable.isNotEmpty()) {
             DownloadForegroundService.ensureStarted(context)
-            recoverable.take(settings.maxConcurrentDownloads).forEach {
-              app.httpDownloadEngine.startOrResume(it, settings)
-            }
+            app.httpDownloadEngine.scheduleQueue(settings)
           }
         }
         FeedSyncWorker.schedulePeriodic(context)

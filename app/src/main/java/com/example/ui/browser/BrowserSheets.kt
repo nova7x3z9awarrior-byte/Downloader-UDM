@@ -303,6 +303,7 @@ fun PasswordManagerDialog(
 @Composable
 fun DetectedMediaDownloadsDialog(
   mediaItems: List<DetectedMediaItem>,
+  hideSmallFiles: Boolean = true,
   isScanning: Boolean,
   canScan: Boolean,
   onRescan: () -> Unit,
@@ -310,12 +311,29 @@ fun DetectedMediaDownloadsDialog(
   onDownloadMedia: (DetectedMediaItem) -> Unit
 ) {
   val colors = LocalUdmColors.current
+  var showSmallOverride by remember { mutableStateOf(false) }
+  val hiddenCount =
+    remember(mediaItems, hideSmallFiles) {
+      if (!hideSmallFiles) 0
+      else mediaItems.count { item ->
+        val threshold = if (item.mimeType.startsWith("image/", true)) 51_200L else 1_048_576L
+        item.sizeBytes in 1L until threshold
+      }
+    }
   val sortedMedia =
-    remember(mediaItems) {
-      mediaItems.sortedWith(
-        compareByDescending<DetectedMediaItem> { qualitySortScore(it.qualityHint) }
-          .thenByDescending { it.detectedAt }
-      )
+    remember(mediaItems, hideSmallFiles, showSmallOverride) {
+      mediaItems
+        .filter { item ->
+          if (!hideSmallFiles || showSmallOverride || item.sizeBytes <= 0L) true
+          else {
+            val threshold = if (item.mimeType.startsWith("image/", true)) 51_200L else 1_048_576L
+            item.sizeBytes >= threshold
+          }
+        }
+        .sortedWith(
+          compareByDescending<DetectedMediaItem> { qualitySortScore(it.qualityHint) }
+            .thenByDescending { it.detectedAt }
+        )
     }
 
   Dialog(
@@ -552,21 +570,34 @@ fun DetectedMediaDownloadsDialog(
 
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.End,
+          horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
-          if (canScan) {
-            TextButton(onClick = onRescan, enabled = !isScanning) {
+          if (hiddenCount > 0) {
+            TextButton(onClick = { showSmallOverride = !showSmallOverride }) {
               Text(
-                text = if (isScanning) "Scanning..." else "Scan page",
-                color = colors.downloadActivity,
-                fontWeight = FontWeight.SemiBold
+                text = if (showSmallOverride) "Hide $hiddenCount small" else "Show $hiddenCount small",
+                color = colors.textSecondary,
+                fontSize = 12.sp
               )
             }
-            Spacer(Modifier.width(4.dp))
+          } else {
+            Spacer(Modifier.width(1.dp))
           }
-          TextButton(onClick = onDismiss) {
-            Text("Close", color = colors.accent, fontWeight = FontWeight.SemiBold)
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            if (canScan) {
+              TextButton(onClick = onRescan, enabled = !isScanning) {
+                Text(
+                  text = if (isScanning) "Scanning..." else "Scan page",
+                  color = colors.downloadActivity,
+                  fontWeight = FontWeight.SemiBold
+                )
+              }
+              Spacer(Modifier.width(4.dp))
+            }
+            TextButton(onClick = onDismiss) {
+              Text("Close", color = colors.accent, fontWeight = FontWeight.SemiBold)
+            }
           }
         }
       }

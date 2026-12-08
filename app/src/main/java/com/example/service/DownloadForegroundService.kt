@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -61,15 +62,31 @@ class DownloadForegroundService : Service() {
             }
           }
         }
-        app.database.downloadDao().observeAll().collect { items ->
+        launch {
+          app.httpDownloadEngine.closeWhenDoneEvents.collect {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+          }
+        }
+        combine(
+          app.database.downloadDao().observeAll(),
+          app.httpDownloadEngine.liveProgress
+        ) { items, live ->
+          items to live
+        }.collect { (items, live) ->
           val active = items.filter { it.status.isActive }
           if (active.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
           } else {
-            val totalSpeed = active.sumOf { it.speedBytesPerSec }
-            val knownTotal = active.filter { it.totalBytes > 0 }.sumOf { it.totalBytes }
-            val knownDone = active.filter { it.totalBytes > 0 }.sumOf { it.downloadedBytes }
+            val totalSpeed =
+              active.sumOf { d -> live[d.id]?.speedBytesPerSec ?: d.speedBytesPerSec }
+            val knownTotal =
+              active.map { d -> live[d.id]?.totalBytes ?: d.totalBytes }.filter { it > 0 }.sum()
+            val knownDone =
+              active
+                .filter { d -> (live[d.id]?.totalBytes ?: d.totalBytes) > 0 }
+                .sumOf { d -> live[d.id]?.downloadedBytes ?: d.downloadedBytes }
             val pct =
               if (knownTotal > 0) ((knownDone * 100L) / knownTotal).toInt().coerceIn(0, 100) else 0
             val title =

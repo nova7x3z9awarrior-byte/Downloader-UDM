@@ -5,10 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.webkit.WebView
@@ -16,6 +13,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.UdmApplication
+import com.example.data.BlockedPopupLogEntity
 import com.example.data.BookmarkEntity
 import com.example.data.BrowserTabEntity
 import com.example.data.DownloadEntity
@@ -27,6 +25,7 @@ import com.example.data.SavedCredentialEntity
 import com.example.data.SearchSourceEntity
 import com.example.data.SecureCrypto
 import com.example.data.SiteRuleEntity
+import com.example.data.StatsDailyEntity
 import com.example.data.TransferKind
 import com.example.data.TransferStatus
 import com.example.data.UdmSettings
@@ -35,17 +34,25 @@ import com.example.engine.AdBlockStats
 import com.example.engine.DebridStatusResult
 import com.example.engine.DetectedMediaItem
 import com.example.engine.FormatUtils
-import com.example.engine.MediaSniffer
+import com.example.engine.HttpDownloadEngine
+import com.example.engine.ItemDownloadOptions
 import com.example.engine.SearchResultItem
+import com.example.engine.StorageStats
 import com.example.engine.SubtitleSearchResult
 import com.example.engine.TorrentFileEntry
 import com.example.engine.TorrentParser
+import com.example.engine.TransferLiveProgress
+import com.example.engine.UrlProbeResult
+import com.example.engine.VideoExtractorEngine
 import com.example.service.DownloadForegroundService
 import com.example.service.FeedSyncWorker
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -74,6 +81,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
   val downloads: StateFlow<List<DownloadEntity>> =
     db.downloadDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val liveProgress: StateFlow<Map<String, TransferLiveProgress>> = app.httpDownloadEngine.liveProgress
+
+  val statsDaily: StateFlow<List<StatsDailyEntity>> =
+    db.statsDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  val blockedPopups: StateFlow<List<BlockedPopupLogEntity>> =
+    db.blockedPopupDao().observeRecent().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   val bookmarks: StateFlow<List<BookmarkEntity>> =
     db.bookmarkDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -127,11 +142,16 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   private val _activeBrowserTabId = MutableStateFlow(_browserTabs.value.first().id)
   val activeBrowserTabId: StateFlow<String> = _activeBrowserTabId.asStateFlow()
 
-  // Live WebView registry so switching tabs/bottom-nav preserves page state without leaking
   val webViewPool = mutableMapOf<String, WebView>()
 
   private val _isScanningBrowserMedia = MutableStateFlow(false)
   val isScanningBrowserMedia: StateFlow<Boolean> = _isScanningBrowserMedia.asStateFlow()
+
+  private val _pendingPopupPrompt = MutableStateFlow<PendingPopupPrompt?>(null)
+  val pendingPopupPrompt: StateFlow<PendingPopupPrompt?> = _pendingPopupPrompt.asStateFlow()
+
+  private val _pendingDownloadConfirm = MutableStateFlow<PendingDownloadConfirm?>(null)
+  val pendingDownloadConfirm: StateFlow<PendingDownloadConfirm?> = _pendingDownloadConfirm.asStateFlow()
 
   private val _pendingTorrent = MutableStateFlow<PendingTorrentDialog?>(null)
   val pendingTorrent: StateFlow<PendingTorrentDialog?> = _pendingTorrent.asStateFlow()
@@ -150,6 +170,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _isBatteryOptimized = MutableStateFlow(false)
   val isBatteryOptimized: StateFlow<Boolean> = _isBatteryOptimized.asStateFlow()
+
+  private val _filterUpdateInProgress = MutableStateFlow(false)
+  val filterUpdateInProgress: StateFlow<Boolean> = _filterUpdateInProgress.asStateFlow()
+
+  private val _ytDlpCheckInProgress = MutableStateFlow(false)
+  val ytDlpCheckInProgress: StateFlow<Boolean> = _ytDlpCheckInProgress.asStateFlow()
 
   private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
   val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
@@ -185,6 +211,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun checkClipboardForLink() {
+    if (!settings.value.offerCopiedLinks) {
+      _clipboardLink.value = null
+      return
+    }
     val cm = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     val text = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
     val looksLikeUrl =
@@ -205,12 +235,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   private fun recoverInterruptedDownloads() {
     viewModelScope.launch(Dispatchers.IO) {
       val s = app.settingsStore.settingsFlow.first()
-      if (s.globalPausedAll) return@launch
+      if (!s.resumeAfterRestart || s.globalPausedAll) return@launch
       val list = db.downloadDao().getAllOnce()
       val active = list.filter { it.status == TransferStatus.DOWNLOADING || it.status == TransferStatus.QUEUED }
-      if (active.isNotEmpty() && canStartTransferByNetworkAndPower(s)) {
+      if (active.isNotEmpty() && app.httpDownloadEngine.evaluateBlockingRule(s) == null) {
         withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
-        active.take(s.maxConcurrentDownloads).forEach { app.httpDownloadEngine.startOrResume(it, s) }
+        app.httpDownloadEngine.scheduleQueue(s)
       }
     }
   }
@@ -222,13 +252,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
       if (!trimmed.contains("://") && !TorrentParser.isMagnetUri(trimmed)) "https://$trimmed" else trimmed
 
     _clipboardLink.value = null
+    val curSettings = settings.value
 
     if (TorrentParser.isMagnetUri(normalized)) {
       val parsed = TorrentParser.parseMagnet(normalized)
       if (parsed != null) {
-        viewModelScope.launch(Dispatchers.IO) {
-          val dup = db.downloadDao().getByUrl(normalized) != null
-          _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+        if (curSettings.addWithoutAsking) {
+          confirmTorrentDownload(parsed, parsed.files)
+        } else {
+          viewModelScope.launch(Dispatchers.IO) {
+            val dup = db.downloadDao().getByUrl(normalized) != null
+            _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+          }
         }
       } else {
         _snackbarMessages.tryEmit("Invalid magnet URI")
@@ -248,8 +283,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             .getOrNull()
         val parsed = bytes?.let { TorrentParser.parseTorrentBytes(it, normalized) }
         if (parsed != null) {
-          val dup = db.downloadDao().getByUrl(normalized) != null
-          _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+          if (curSettings.addWithoutAsking) {
+            confirmTorrentDownload(parsed, parsed.files)
+          } else {
+            val dup = db.downloadDao().getByUrl(normalized) != null
+            _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+          }
         } else {
           _snackbarMessages.tryEmit("Could not parse .torrent metadata")
         }
@@ -257,19 +296,20 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
 
-    // Check if video/audio media page or HLS/DASH stream
     viewModelScope.launch(Dispatchers.IO) {
-      val s = settings.value
       if (app.hlsDashEngine.isHls(normalized) ||
         app.hlsDashEngine.isDash(normalized) ||
         app.videoExtractorEngine.isLikelyMediaPage(normalized)) {
         _snackbarMessages.tryEmit("Inspecting media formats...")
         val extraction = app.videoExtractorEngine.extract(normalized)
-        if (extraction.formats.isNotEmpty()) {
-          _pendingExtraction.value = PendingExtractionDialog(extraction)
-          return@launch
-        } else if (app.videoExtractorEngine.isLikelyMediaPage(normalized)) {
-          _pendingExtraction.value = PendingExtractionDialog(extraction)
+        if (extraction.formats.isNotEmpty() || app.videoExtractorEngine.isLikelyMediaPage(normalized)) {
+          val askEachTime = curSettings.videoDefaultQuality.equals("Ask each time", true)
+          if (!askEachTime && curSettings.addWithoutAsking && extraction.formats.isNotEmpty()) {
+            val preferred = pickPreferredExtractedFormat(extraction.formats, curSettings)
+            startExtractedFormat(extraction.title, normalized, preferred)
+          } else {
+            _pendingExtraction.value = PendingExtractionDialog(extraction)
+          }
           return@launch
         }
       }
@@ -290,6 +330,24 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun pickPreferredExtractedFormat(
+    formats: List<com.example.engine.ExtractedMediaFormat>,
+    s: UdmSettings
+  ): com.example.engine.ExtractedMediaFormat {
+    if (s.videoSaveAs.equals("Audio", true)) {
+      return formats.firstOrNull { it.isAudioOnly } ?: formats.first()
+    }
+    val targetH = s.videoDefaultQuality.removeSuffix("p").toIntOrNull()
+    val videos = formats.filter { !it.isAudioOnly }
+    if (targetH != null && videos.isNotEmpty()) {
+      return videos.firstOrNull {
+        val h = it.quality.removeSuffix("p").toIntOrNull()
+        h != null && h <= targetH
+      } ?: videos.first()
+    }
+    return formats.first()
+  }
+
   fun openTorrentDocument(uri: Uri) {
     viewModelScope.launch(Dispatchers.IO) {
       val bytes =
@@ -303,8 +361,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarMessages.tryEmit("Invalid .torrent file")
         return@launch
       }
-      val dup = db.downloadDao().getAllOnce().any { it.metadataJson.contains(parsed.infoHash) }
-      _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+      if (settings.value.addWithoutAsking) {
+        confirmTorrentDownload(parsed, parsed.files)
+      } else {
+        val dup = db.downloadDao().getAllOnce().any { it.metadataJson.contains(parsed.infoHash) }
+        _pendingTorrent.value = PendingTorrentDialog(parsed, dup)
+      }
     }
   }
 
@@ -375,7 +437,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val ext =
       when {
         format.isStream -> ".ts"
-        format.isAudioOnly -> ".mp3"
+        format.isAudioOnly ->
+          when (settings.value.audioDefaultFormat) {
+            "Opus" -> ".opus"
+            "M4A" -> ".m4a"
+            else -> ".mp3"
+          }
         else -> ".mp4"
       }
     val safeTitle = FormatUtils.sanitizeFileName(title).let { if (it.contains('.')) it else "$it$ext" }
@@ -393,6 +460,188 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
       sourcePageUrl = pageUrl,
       referer = pageUrl
     )
+  }
+
+  fun openDownloadConfirm(confirm: PendingDownloadConfirm) {
+    _pendingDownloadConfirm.value = confirm
+  }
+
+  fun dismissDownloadConfirm() {
+    _pendingDownloadConfirm.value = null
+  }
+
+  suspend fun probeDownloadConfirmUrl(
+    url: String,
+    referer: String,
+    userAgent: String,
+    proxyAddress: String = ""
+  ): UrlProbeResult =
+    withContext(Dispatchers.IO) {
+      app.httpDownloadEngine.probeUrl(
+        url = url,
+        referer = referer,
+        userAgent = userAgent.ifBlank { VideoExtractorEngine.DEFAULT_UA },
+        proxyAddress = proxyAddress
+      )
+    }
+
+  fun getStorageStats(): StorageStats = app.httpDownloadEngine.storageStats()
+
+  fun getDefaultDownloadFolderPath(fileName: String, mimeType: String): String {
+    val s = settings.value
+    if (s.storageTreeUri.isNotBlank()) return s.storageTreeUri
+    val base = app.httpDownloadEngine.baseDownloadDir()
+    val targetDir =
+      if (s.sortByTypeSubfolders) File(base, FormatUtils.categorySubfolder(fileName, mimeType))
+      else base
+    if (!targetDir.exists()) targetDir.mkdirs()
+    return targetDir.absolutePath
+  }
+
+  fun getSaveFolderPresets(): List<String> {
+    val base = app.httpDownloadEngine.baseDownloadDir()
+    val dirs =
+      listOf(
+        File(base, "Videos"),
+        File(base, "Audio"),
+        File(base, "Archives"),
+        File(base, "Documents"),
+        File(base, "Files"),
+        base
+      )
+    dirs.forEach { if (!it.exists()) it.mkdirs() }
+    return dirs.map { it.absolutePath }.distinct()
+  }
+
+  fun submitConfirmedDownload(
+    url: String,
+    fileNameStem: String,
+    fileExtension: String,
+    savePathOrTreeUri: String,
+    wifiOnly: Boolean,
+    retryEnabled: Boolean,
+    useProxy: Boolean,
+    proxyAddress: String,
+    hiddenFile: Boolean,
+    useAdvancedMethod: Boolean,
+    partsCount: Int,
+    useSystemDownloadManager: Boolean,
+    sourcePageUrl: String,
+    referer: String,
+    userAgent: String,
+    mimeType: String,
+    kind: TransferKind,
+    totalBytes: Long,
+    startImmediately: Boolean
+  ) {
+    _pendingDownloadConfirm.value = null
+    val cleanUrl = url.trim()
+    if (cleanUrl.isBlank()) return
+
+    val cleanStem = fileNameStem.trim().removePrefix(".")
+    val cleanExt = fileExtension.trim().removePrefix(".")
+    val rawName =
+      when {
+        cleanStem.isBlank() && cleanExt.isBlank() -> FormatUtils.guessFileName(cleanUrl, mimeType = mimeType)
+        cleanExt.isBlank() -> cleanStem
+        else -> "$cleanStem.$cleanExt"
+      }
+    val prefixedName = if (hiddenFile && !rawName.startsWith(".")) ".$rawName" else rawName
+    val finalTitle = FormatUtils.sanitizeFileName(prefixedName)
+
+    if (useSystemDownloadManager) {
+      val result =
+        app.httpDownloadEngine.enqueueViaSystemDownloadManager(
+          title = finalTitle,
+          url = cleanUrl,
+          referer = referer,
+          userAgent = userAgent,
+          mimeType = mimeType,
+          wifiOnly = wifiOnly
+        )
+      result
+        .onSuccess { dmId ->
+          _snackbarMessages.tryEmit("System DownloadManager #$dmId started: $finalTitle")
+        }
+        .onFailure { err ->
+          _snackbarMessages.tryEmit("System DownloadManager error: ${err.message ?: "Unavailable"}")
+        }
+      return
+    }
+
+    viewModelScope.launch(Dispatchers.IO) {
+      val s = settings.value
+      val isSafTree = savePathOrTreeUri.startsWith("content://", ignoreCase = true)
+      val targetDir =
+        if (!isSafTree && savePathOrTreeUri.isNotBlank()) File(savePathOrTreeUri).apply { if (!exists()) mkdirs() }
+        else File(getDefaultDownloadFolderPath(finalTitle, mimeType)).apply { if (!exists()) mkdirs() }
+
+      var destFile = File(targetDir, finalTitle)
+      if (destFile.exists()) {
+        val stem = finalTitle.substringBeforeLast('.', finalTitle)
+        val ext = if (finalTitle.contains('.')) ".${finalTitle.substringAfterLast('.')}" else ""
+        var idx = 1
+        while (destFile.exists() && idx < 500) {
+          destFile = File(targetDir, "$stem ($idx)$ext")
+          idx++
+        }
+      }
+
+      val resolvedKind =
+        when {
+          kind == TransferKind.HLS || app.hlsDashEngine.isHls(cleanUrl, mimeType) -> TransferKind.HLS
+          kind == TransferKind.DASH || app.hlsDashEngine.isDash(cleanUrl, mimeType) -> TransferKind.DASH
+          else -> kind
+        }
+
+      val encodedMeta =
+        HttpDownloadEngine.encodeItemOptions(
+          ItemDownloadOptions(
+            wifiOnly = wifiOnly,
+            retryEnabled = retryEnabled,
+            proxyAddress = if (useProxy) proxyAddress.trim() else "",
+            customTreeUri = if (isSafTree) savePathOrTreeUri else ""
+          )
+        )
+
+      val effectiveParts = if (useAdvancedMethod) partsCount.coerceIn(1, 32) else 1
+      val id = UUID.randomUUID().toString()
+      val entity =
+        DownloadEntity(
+          id = id,
+          title = destFile.name,
+          url = cleanUrl,
+          sourcePageUrl = sourcePageUrl,
+          referer = referer,
+          userAgent = userAgent,
+          mimeType = mimeType,
+          kind = resolvedKind,
+          status = if (startImmediately) TransferStatus.QUEUED else TransferStatus.PAUSED,
+          totalBytes = totalBytes.coerceAtLeast(-1L),
+          partsCount = effectiveParts,
+          filePath = if (isSafTree) "" else destFile.absolutePath,
+          safUri = "",
+          metadataJson = encodedMeta,
+          isPausedByRule = false,
+          pausedReason = if (!startImmediately) "Added paused by user" else ""
+        )
+
+      if (!startImmediately) {
+        db.downloadDao().upsert(entity)
+        _snackbarMessages.tryEmit("Added to queue (paused): ${entity.title}")
+        return@launch
+      }
+
+      val ruleReason = app.httpDownloadEngine.evaluateBlockingRuleForItem(entity, s)
+      if (ruleReason != null) {
+        db.downloadDao().upsert(entity.copy(status = TransferStatus.PAUSED, isPausedByRule = true, pausedReason = ruleReason))
+        _snackbarMessages.tryEmit("Queued ($ruleReason)")
+        return@launch
+      }
+      withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+      app.httpDownloadEngine.enqueueAndStart(entity, s)
+      _snackbarMessages.tryEmit("Started: ${entity.title}")
+    }
   }
 
   fun enqueueDirectDownload(
@@ -420,14 +669,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           status = TransferStatus.QUEUED,
           partsCount = s.partsCount
         )
-      db.downloadDao().upsert(entity)
-      if (!canStartTransferByNetworkAndPower(s)) {
-        db.downloadDao().updateStatus(id, TransferStatus.PAUSED, byRule = true, reason = "Waiting for network/power rule")
-        _snackbarMessages.tryEmit("Queued (paused by network/power rule)")
+      val ruleReason = app.httpDownloadEngine.evaluateBlockingRule(s)
+      if (ruleReason != null) {
+        db.downloadDao().upsert(entity.copy(status = TransferStatus.PAUSED, isPausedByRule = true, pausedReason = ruleReason))
+        _snackbarMessages.tryEmit("Queued ($ruleReason)")
         return@launch
       }
       withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
-      app.httpDownloadEngine.startOrResume(entity, s)
+      app.httpDownloadEngine.enqueueAndStart(entity, s)
       _snackbarMessages.tryEmit("Added: ${entity.title}")
     }
   }
@@ -435,14 +684,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   fun togglePauseResume(item: DownloadEntity) {
     val s = settings.value
     if (item.status.isActive) {
-      // Optimistic immediate UI update
       viewModelScope.launch(Dispatchers.IO) { db.downloadDao().updateStatus(item.id, TransferStatus.PAUSED) }
       app.httpDownloadEngine.pause(item.id)
     } else {
       viewModelScope.launch(Dispatchers.IO) {
-        db.downloadDao().updateStatus(item.id, TransferStatus.QUEUED)
-        withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
-        app.httpDownloadEngine.startOrResume(item, s)
+        val ruleReason = app.httpDownloadEngine.evaluateBlockingRule(s)
+        if (ruleReason != null) {
+          _snackbarMessages.tryEmit(ruleReason)
+        } else {
+          db.downloadDao().updateStatus(item.id, TransferStatus.QUEUED)
+          withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
+          app.httpDownloadEngine.startOrResume(item, s)
+        }
       }
     }
   }
@@ -457,7 +710,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   fun resumeAll() {
     viewModelScope.launch(Dispatchers.IO) {
       app.settingsStore.update { it.copy(globalPausedAll = false) }
-      val s = settings.value
+      val s = settings.value.copy(globalPausedAll = false)
       withContext(Dispatchers.Main) { DownloadForegroundService.ensureStarted(app) }
       app.httpDownloadEngine.resumeAll(s)
     }
@@ -596,12 +849,21 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val q = (customQuery ?: _searchState.value.query).trim()
     if (q.isBlank()) return
     searchJob?.cancel()
+    val s = settings.value
     _searchState.update { it.copy(query = q, isSearching = true, results = emptyList()) }
     searchJob =
       viewModelScope.launch(Dispatchers.IO) {
         db.recentSearchDao().upsert(RecentSearchEntity(query = q, category = _searchState.value.selectedCategory))
         val results =
-          app.searchEngine.searchParallel(q, _searchState.value.selectedCategory) { statuses ->
+          app.searchEngine.searchParallel(
+            query = q,
+            category = _searchState.value.selectedCategory,
+            timeoutSec = s.searchTimeoutSec,
+            resultsPerSource = s.resultsPerSource,
+            hideDeadTorrents = s.hideDeadTorrents,
+            trustedUploadersOnly = s.trustedUploadersOnly,
+            includeAdult = s.showAdultSources
+          ) { statuses ->
             _searchState.update { it.copy(providerStatuses = statuses) }
           }
         _searchState.update { it.copy(isSearching = false, results = results) }
@@ -750,6 +1012,24 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun showPopupPrompt(tabId: String, sourceHost: String, targetUrl: String) {
+    _pendingPopupPrompt.value = PendingPopupPrompt(tabId, sourceHost, targetUrl)
+  }
+
+  fun dismissPopupPrompt() {
+    _pendingPopupPrompt.value = null
+  }
+
+  fun logBlockedPopup(sourceHost: String, targetUrl: String, reason: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      app.adBlockEngine.logBlockedPopup(sourceHost, targetUrl, reason)
+    }
+  }
+
+  fun clearBlockedPopups() {
+    viewModelScope.launch(Dispatchers.IO) { db.blockedPopupDao().clearAll() }
+  }
+
   fun recordDetectedMedia(tabId: String, candidate: DetectedMediaItem) {
     _browserTabs.update { list ->
       list.map { tab ->
@@ -768,7 +1048,6 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch(Dispatchers.IO) {
       _isScanningBrowserMedia.value = true
       try {
-        // 1. Expand any sniffed HLS / DASH master manifests into individual quality variants (1080p, 720p, etc.)
         val existingStreams = tab.detectedMedia.filter { it.isStream }.toList()
         existingStreams.forEach { stream ->
           val headers =
@@ -803,7 +1082,6 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           }
         }
 
-        // 2. Inspect page HTML / OpenGraph / <video> tags for any additional un-sniffed qualities
         val extraction = app.videoExtractorEngine.extract(tab.url)
         extraction.formats.forEach { f ->
           val ext =
@@ -831,7 +1109,6 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           )
         }
       } catch (_: Throwable) {
-        // Ignore transient network errors when inspecting page
       } finally {
         _isScanningBrowserMedia.value = false
       }
@@ -848,7 +1125,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun recordHistoryIfAllowed(tab: BrowserTabState, title: String, url: String) {
-    if (tab.isIncognito || url.isBlank() || url.startsWith("about:")) return
+    if (!settings.value.saveBrowserHistory || tab.isIncognito || url.isBlank() || url.startsWith("about:")) return
     viewModelScope.launch(Dispatchers.IO) {
       db.historyDao().insert(HistoryEntity(title = title.ifBlank { url }, url = url))
       persistNormalTabs()
@@ -891,6 +1168,27 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun setSitePopupPolicy(host: String, policy: String) {
+    if (host.isBlank()) return
+    viewModelScope.launch(Dispatchers.IO) {
+      val current = db.siteRuleDao().getForHost(host) ?: SiteRuleEntity(host = host)
+      val next = current.copy(popupPolicy = policy, updatedAt = System.currentTimeMillis())
+      db.siteRuleDao().upsert(next)
+      app.adBlockEngine.updateSiteRuleInCache(next)
+    }
+  }
+
+  fun deleteSiteRule(host: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      db.siteRuleDao().deleteByHost(host)
+      app.adBlockEngine.removeSiteRuleFromCache(host)
+    }
+  }
+
+  fun resetAdBlockStats() {
+    app.adBlockEngine.resetStats()
+  }
+
   fun addCustomHideSelector(host: String, selector: String) {
     if (host.isBlank() || selector.isBlank()) return
     viewModelScope.launch(Dispatchers.IO) {
@@ -923,12 +1221,16 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   // --- Settings, Filter Lists, Sources, Feeds, Subtitles, Debrid, Backup ---
 
   fun updateSettings(transform: (UdmSettings) -> UdmSettings) {
-    viewModelScope.launch(Dispatchers.IO) { app.settingsStore.update(transform) }
+    viewModelScope.launch(Dispatchers.IO) {
+      app.settingsStore.update(transform)
+      val updated = app.settingsStore.settingsFlow.first()
+      app.httpDownloadEngine.scheduleQueue(updated)
+    }
   }
 
   fun toggleFilterList(list: FilterListEntity) {
     viewModelScope.launch(Dispatchers.IO) {
-      db.filterListDao().upsert(list.copy(enabled = !list.enabled))
+      app.adBlockEngine.onListToggled(list, !list.enabled)
     }
   }
 
@@ -940,6 +1242,41 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun updateAllEnabledFilterListsNow() {
+    if (_filterUpdateInProgress.value) return
+    viewModelScope.launch(Dispatchers.IO) {
+      _filterUpdateInProgress.value = true
+      try {
+        val enabled = db.filterListDao().getAllOnce().filter { it.enabled && it.url.isNotBlank() }
+        var okCount = 0
+        coroutineScope {
+          enabled.chunked(4).forEach { batch ->
+            val res = batch.map { item -> async { app.adBlockEngine.updateFilterList(item) } }.awaitAll()
+            okCount += res.count { it.isSuccess }
+          }
+        }
+        app.settingsStore.update { it.copy(filterListsLastCheckedAt = System.currentTimeMillis()) }
+        _snackbarMessages.tryEmit("Updated $okCount of ${enabled.size} active lists")
+      } finally {
+        _filterUpdateInProgress.value = false
+      }
+    }
+  }
+
+  fun addCustomFilterList(name: String, url: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val res = app.adBlockEngine.addCustomFilterList(name, url)
+      res.onSuccess { _snackbarMessages.tryEmit("Added ${it.name} (${it.ruleCount} rules)") }
+        .onFailure { _snackbarMessages.tryEmit(it.message ?: "Could not add filter list") }
+    }
+  }
+
+  fun deleteCustomFilterList(id: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      app.adBlockEngine.deleteCustomFilterList(id)
+    }
+  }
+
   fun toggleSearchSource(src: SearchSourceEntity) {
     viewModelScope.launch(Dispatchers.IO) { db.searchSourceDao().upsert(src.copy(enabled = !src.enabled)) }
   }
@@ -947,17 +1284,48 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   fun addCustomTorznabSource(name: String, endpoint: String) {
     if (name.isBlank() || endpoint.isBlank()) return
     viewModelScope.launch(Dispatchers.IO) {
+      val cleanEndpoint = endpoint.trim()
+      val formattedUrl =
+        if (cleanEndpoint.contains("{query}")) cleanEndpoint
+        else if (cleanEndpoint.contains("?")) "$cleanEndpoint&q={query}"
+        else "${cleanEndpoint.trimEnd('/')}/api?t=search&q={query}"
       db.searchSourceDao().upsert(
         SearchSourceEntity(
           id = "custom_${System.currentTimeMillis()}",
           name = name.trim(),
-          categorySupport = "All",
-          endpointUrl = endpoint.trim(),
+          categorySupport = "All,Movies,TV,Anime,Music,Apps,Books",
+          endpointUrl = formattedUrl,
           kind = "TORZNAB",
           enabled = true,
-          isBuiltIn = false
+          isBuiltIn = false,
+          subtitle = "Jackett / Prowlarr",
+          monogram = name.trim().take(2).uppercase(),
+          sortOrder = 999
         )
       )
+      _snackbarMessages.tryEmit("Connected $name")
+    }
+  }
+
+  fun checkYtDlpReleaseNow() {
+    if (_ytDlpCheckInProgress.value) return
+    viewModelScope.launch(Dispatchers.IO) {
+      _ytDlpCheckInProgress.value = true
+      try {
+        app.videoExtractorEngine.fetchLatestYtDlpRelease()
+          .onSuccess { tag ->
+            app.settingsStore.update {
+              it.copy(ytDlpVersion = tag, ytDlpLastCheckedAt = System.currentTimeMillis())
+            }
+            _snackbarMessages.tryEmit("Video helper checked: yt-dlp $tag")
+          }
+          .onFailure { err ->
+            app.settingsStore.update { it.copy(ytDlpLastCheckedAt = System.currentTimeMillis()) }
+            _snackbarMessages.tryEmit("Check failed: ${err.message ?: "Network error"}")
+          }
+      } finally {
+        _ytDlpCheckInProgress.value = false
+      }
     }
   }
 
@@ -1070,19 +1438,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  private fun canStartTransferByNetworkAndPower(s: UdmSettings): Boolean {
-    if (s.wifiOnly) {
-      val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-      val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-      if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) return false
-    }
-    val bm = app.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-    if (bm != null) {
-      val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-      if (level in 1 until s.pauseBelowBatteryPercent) return false
-      if (s.chargingOnly && !bm.isCharging) return false
-    }
-    return true
+  fun clearStatsHistory() {
+    viewModelScope.launch(Dispatchers.IO) { db.statsDao().clearAll() }
   }
 
   fun resolveSearchEngineUrl(input: String, s: UdmSettings): String {
@@ -1094,11 +1451,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val q = Uri.encode(trimmed)
     return when (s.searchEngine) {
       "Google" -> "https://www.google.com/search?q=$q"
+      "Bing" -> "https://www.bing.com/search?q=$q"
+      "Brave" -> "https://search.brave.com/search?q=$q"
       "Startpage" -> "https://www.startpage.com/do/search?q=$q"
-      "SearXNG" ->
+      "Custom", "SearXNG" ->
         if (s.customSearchTemplate.isNotBlank()) s.customSearchTemplate.replace("{query}", q)
         else "https://searx.be/search?q=$q"
-      else -> "https://duckduckgo.com/?q=$q"
+      else -> "https://html.duckduckgo.com/?q=$q"
     }
   }
 
