@@ -36,9 +36,10 @@ class UdmTypeConverters {
     SavedCredentialEntity::class,
     BrowserTabEntity::class,
     StatsDailyEntity::class,
-    BlockedPopupLogEntity::class
+    BlockedPopupLogEntity::class,
+    UserScriptEntity::class
   ],
-  version = 2,
+  version = 3,
   exportSchema = false
 )
 @TypeConverters(UdmTypeConverters::class)
@@ -57,6 +58,7 @@ abstract class UdmDatabase : RoomDatabase() {
   abstract fun browserTabDao(): BrowserTabDao
   abstract fun statsDao(): StatsDao
   abstract fun blockedPopupDao(): BlockedPopupDao
+  abstract fun userScriptDao(): UserScriptDao
 
   companion object {
     @Volatile private var INSTANCE: UdmDatabase? = null
@@ -103,6 +105,26 @@ abstract class UdmDatabase : RoomDatabase() {
         }
       }
 
+    val MIGRATION_2_3: Migration =
+      object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+          db.execSQL("ALTER TABLE downloads ADD COLUMN originalUrl TEXT NOT NULL DEFAULT ''")
+          db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS user_scripts (
+              id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+              name TEXT NOT NULL,
+              matchPattern TEXT NOT NULL,
+              scriptCode TEXT NOT NULL,
+              enabled INTEGER NOT NULL,
+              approvedByUser INTEGER NOT NULL,
+              updatedAt INTEGER NOT NULL
+            )
+            """.trimIndent()
+          )
+        }
+      }
+
     fun getInstance(context: Context): UdmDatabase =
       INSTANCE ?: synchronized(this) {
         INSTANCE ?: Room.databaseBuilder(
@@ -110,7 +132,7 @@ abstract class UdmDatabase : RoomDatabase() {
             UdmDatabase::class.java,
             "udm_database.db"
           )
-          .addMigrations(MIGRATION_1_2)
+          .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
           .build()
           .also { INSTANCE = it }
       }

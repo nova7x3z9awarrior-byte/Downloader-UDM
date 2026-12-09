@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -813,8 +814,8 @@ fun AppearanceSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
         )
         CardDivider()
         SettingsToggleRow(
-          title = "Swipe to pause or remove",
-          subtitle = "Swipe a download right to pause or resume it, or left to remove it from the list.",
+          title = "Swipe to pause or resume",
+          subtitle = "Swipe an active or paused download right to pause or resume it.",
           checked = settings.swipeActionsEnabled,
           onCheckedChange = { v -> viewModel.updateSettings { it.copy(swipeActionsEnabled = v) } }
         )
@@ -903,43 +904,55 @@ fun AppearanceSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
 
     item { SettingsSectionHeader("App icon") }
 
-    item {
-      SettingsCard {
-        val rows = iconPresets.chunked(4)
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-          rows.forEach { rowIcons ->
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-              rowIcons.forEach { preset ->
-                val selected = settings.appIconPreset == preset
-                Column(
-                  modifier =
-                    Modifier.weight(1f)
-                      .clickable { viewModel.updateSettings { it.copy(appIconPreset = preset) } }
-                      .padding(horizontal = 2.dp),
-                  horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                  Box(
-                    modifier =
-                      Modifier.size(58.dp)
-                        .then(
-                          if (selected) Modifier.border(2.dp, colors.accent, RoundedCornerShape(30.dp)).padding(3.dp)
-                          else Modifier.padding(3.dp)
-                        ),
-                    contentAlignment = Alignment.Center
-                  ) {
-                    UdmAppIconPreview(presetName = preset, size = 50.dp)
-                  }
-                  Spacer(Modifier.height(4.dp))
-                  Text(
-                    preset,
-                    fontSize = 11.sp,
-                    color = if (selected) colors.textPrimary else colors.textSecondary,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 13.sp,
-                    maxLines = 2
-                  )
-                }
+    val iconRows = iconPresets.chunked(4)
+    itemsIndexed(iconRows, key = { idx, _ -> "icon_row_$idx" }) { rIdx, rowIcons ->
+      val topRadius = if (rIdx == 0) 16.dp else 0.dp
+      val bottomRadius = if (rIdx == iconRows.lastIndex) 16.dp else 0.dp
+      Surface(
+        color = colors.card,
+        shape =
+          RoundedCornerShape(
+            topStart = topRadius,
+            topEnd = topRadius,
+            bottomStart = bottomRadius,
+            bottomEnd = bottomRadius
+          ),
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth()
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+          rowIcons.forEach { preset ->
+            val selected = settings.appIconPreset == preset
+            Column(
+              modifier =
+                Modifier.weight(1f)
+                  .clickable { viewModel.updateSettings { it.copy(appIconPreset = preset) } }
+                  .padding(horizontal = 2.dp),
+              horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+              Box(
+                modifier =
+                  Modifier.size(58.dp)
+                    .then(
+                      if (selected) Modifier.border(2.dp, colors.accent, RoundedCornerShape(30.dp)).padding(3.dp)
+                      else Modifier.padding(3.dp)
+                    ),
+                contentAlignment = Alignment.Center
+              ) {
+                UdmAppIconPreview(presetName = preset, size = 50.dp)
               }
+              Spacer(Modifier.height(4.dp))
+              Text(
+                preset,
+                fontSize = 11.sp,
+                color = if (selected) colors.textPrimary else colors.textSecondary,
+                textAlign = TextAlign.Center,
+                lineHeight = 13.sp,
+                maxLines = 2
+              )
             }
           }
         }

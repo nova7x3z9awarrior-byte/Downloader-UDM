@@ -41,14 +41,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.SecureCrypto
+import com.example.engine.FormatUtils
 import com.example.ui.icons.UdmAppIconPreview
 import com.example.ui.theme.LocalUdmColors
 import com.example.ui.theme.SpaceMonoFontFamily
@@ -76,6 +79,7 @@ fun SettingsSubScreenHost(
     SettingsDest.BROWSER_MORE -> BrowserMoreSubScreen(viewModel, onBack)
     SettingsDest.BROWSER_BOOKMARKS -> BrowserBookmarksSubScreen(viewModel, onBack)
     SettingsDest.BROWSER_HISTORY -> BrowserHistorySubScreen(viewModel, onBack)
+    SettingsDest.BROWSER_USER_SCRIPTS -> BrowserUserScriptsSubScreen(viewModel, onBack)
     SettingsDest.SEARCH_SOURCES -> SearchSourcesSubScreen(viewModel, onBack)
     SettingsDest.ADDING_FINISHING -> AddingFinishingSubScreen(viewModel, onBack)
     SettingsDest.VIDEO_SITES -> VideoSitesSubScreen(viewModel, onBack)
@@ -528,11 +532,28 @@ private fun StorageSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
       SettingsCard {
         Column(modifier = Modifier.padding(16.dp)) {
           InfoRow("Download folder", settings.storageDisplayPath)
+          InfoRow(
+            "Type subfolders",
+            if (settings.sortByTypeSubfolders) FormatUtils.DEFAULT_TYPE_SUBFOLDERS.joinToString(" · ")
+            else "Off (all in UDM)"
+          )
           Spacer(Modifier.height(10.dp))
-          Button(
-            onClick = { safFolderLauncher.launch(null) },
-            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
-          ) { Text("Choose SAF Download Folder") }
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+              onClick = { safFolderLauncher.launch(null) },
+              colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent)
+            ) { Text("Choose SAF Folder") }
+            if (settings.storageTreeUri.isNotBlank()) {
+              OutlinedButton(
+                onClick = {
+                  viewModel.updateSettings {
+                    it.copy(storageTreeUri = "", storageDisplayPath = "Download/UDM")
+                  }
+                },
+                border = BorderStroke(1.dp, colors.border)
+              ) { Text("Use Download/UDM", color = colors.textPrimary) }
+            }
+          }
         }
       }
     }
@@ -657,10 +678,62 @@ private fun NetworkSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
 @Composable
 private fun PowerSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
   val colors = LocalUdmColors.current
+  val context = LocalContext.current
   val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val isBatteryOptimized by viewModel.isBatteryOptimized.collectAsStateWithLifecycle()
+
+  LifecycleResumeEffect(Unit) {
+    viewModel.refreshSystemWarnings()
+    onPauseOrDispose {}
+  }
+
+  val batterySettingsLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+      viewModel.refreshSystemWarnings()
+    }
+
   SettingsSubScaffold(title = "Power", onBack = onBack) {
+    if (isBatteryOptimized) {
+      item {
+        SettingsCard {
+          Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+              "Allow background usage",
+              style = MaterialTheme.typography.titleSmall,
+              color = colors.warning,
+              fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+              "Android may pause downloads when UDM is in the background. Open Battery usage and choose Unrestricted.",
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.textSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+              onClick = {
+                val intent = buildBatteryUsageSettingsIntent(context)
+                runCatching { batterySettingsLauncher.launch(intent) }
+                  .onFailure { runCatching { context.startActivity(intent) } }
+              },
+              border = BorderStroke(1.dp, colors.border),
+              colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.raised),
+              modifier = Modifier.testTag("power_allow_background_button")
+            ) {
+              Text("Allow background", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            }
+          }
+        }
+      }
+    }
     item {
       SettingsCard {
+        if (!isBatteryOptimized) {
+          Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            InfoRow("Background usage", "Unrestricted · Allowed")
+          }
+          CardDivider()
+        }
         Column(modifier = Modifier.padding(16.dp)) {
           Text("Pause below battery: ${settings.pauseBelowBatteryPercent}%", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
           Slider(

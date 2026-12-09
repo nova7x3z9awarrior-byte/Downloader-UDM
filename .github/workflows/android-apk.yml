@@ -56,7 +56,6 @@ jobs:
 
       - name: Run unit tests
         id: unit-tests
-        continue-on-error: true
         run: ./gradlew --no-daemon testDebugUnitTest
 
       - name: Verify APK signature and package
@@ -76,10 +75,5 @@ jobs:
           retention-days: 14
 
       - name: Report test status
-        if: always()
-        run: |
-          if [ "${{ steps.unit-tests.outcome }}" = "success" ]; then
-            echo "Unit tests passed."
-          else
-            echo "::warning::APK build completed, but unit tests did not pass. Check the test step logs."
-          fi
+        if: success()
+        run: echo "APK build and all unit tests passed."

@@ -333,4 +333,18 @@ class UdmEnginesUnitTest {
     assertTrue("Hidden file dot prefix must be preserved", hidden.startsWith("."))
     assertEquals(".Blade.Runner.2049.mkv", hidden)
   }
+
+  @Test
+  fun formatUtils_categorySubfolderMapsAllSixFolders() {
+    assertEquals("Video", FormatUtils.categorySubfolder("movie.mkv", "video/x-matroska"))
+    assertEquals("Audio", FormatUtils.categorySubfolder("track.mp3", "audio/mpeg"))
+    assertEquals("Images", FormatUtils.categorySubfolder("wallpaper.webp", "image/webp"))
+    assertEquals("Compressed", FormatUtils.categorySubfolder("backup.zip", "application/zip"))
+    assertEquals("Documents", FormatUtils.categorySubfolder("manual.pdf", "application/pdf"))
+    assertEquals("Other", FormatUtils.categorySubfolder("installer.apk", "application/vnd.android.package-archive"))
+    assertEquals(
+      listOf("Video", "Audio", "Images", "Compressed", "Documents", "Other"),
+      FormatUtils.DEFAULT_TYPE_SUBFOLDERS
+    )
+  }
 }

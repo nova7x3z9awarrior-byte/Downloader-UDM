@@ -164,7 +164,7 @@ fun AddingFinishingSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
         CardDivider()
         SettingsToggleRow(
           title = "Organize into type folders",
-          subtitle = "Place finished downloads in Video, Audio, Documents or Archives folders.",
+          subtitle = "Place finished downloads in Video, Audio, Images, Compressed, Documents or Other folders.",
           checked = settings.sortByTypeSubfolders,
           onCheckedChange = { v -> viewModel.updateSettings { it.copy(sortByTypeSubfolders = v) } }
         )

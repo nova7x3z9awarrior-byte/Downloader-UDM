@@ -111,30 +111,64 @@ fun FilterListsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
   val grouped = remember(lists) { lists.groupBy { it.category } }
   val categoryOrder = listOf("Built in", "Ads", "Privacy", "Malware", "Annoyances", "Multipurpose", "Custom")
 
-  SettingsSubScaffold(title = "Filter lists", onBack = onBack) {
-    item {
-      SettingsCaption(
-        "$enabledCount lists on. UDM checks for new versions once a day on Wi-Fi, even when it's closed."
-      )
+  SettingsSubScaffold(title = "Filter lists", onBack = onBack, itemSpacing = 0.dp) {
+    item(key = "filter_caption") {
+      Box(modifier = Modifier.padding(bottom = 12.dp)) {
+        SettingsCaption(
+          "$enabledCount lists on. UDM checks for new versions once a day on Wi-Fi, even when it's closed."
+        )
+      }
     }
 
     categoryOrder.forEach { catName ->
       val catItems = grouped[catName].orEmpty()
-      if (catItems.isNotEmpty() || catName == "Built in") {
-        item(key = "header_$catName") { SettingsSectionHeader(catName) }
-        item(key = "card_$catName") {
-          SettingsCard {
-            catItems.forEachIndexed { idx, fl ->
+      val isBuiltInCat = catName == "Built in"
+      if (catItems.isNotEmpty() || isBuiltInCat) {
+        item(key = "header_$catName") {
+          Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) {
+            SettingsSectionHeader(catName)
+          }
+        }
+        itemsIndexed(catItems, key = { _, fl -> "fl_${fl.id}" }) { idx, fl ->
+          val isFirst = idx == 0
+          val isLast = !isBuiltInCat && idx == catItems.lastIndex
+          Surface(
+            color = colors.card,
+            shape = RoundedCornerShape(
+              topStart = if (isFirst) 16.dp else 0.dp,
+              topEnd = if (isFirst) 16.dp else 0.dp,
+              bottomStart = if (isLast) 16.dp else 0.dp,
+              bottomEnd = if (isLast) 16.dp else 0.dp
+            ),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth().padding(bottom = if (isLast) 12.dp else 0.dp)
+          ) {
+            Column {
               FilterListToggleRow(
                 item = fl,
                 onToggle = { viewModel.toggleFilterList(fl) },
                 onDeleteCustom = if (!fl.isBuiltIn) { { viewModel.deleteCustomFilterList(fl.id) } } else null
               )
-              if (idx < catItems.lastIndex || catName == "Built in") {
+              if (idx < catItems.lastIndex || isBuiltInCat) {
                 CardDivider()
               }
             }
-            if (catName == "Built in") {
+          }
+        }
+        if (isBuiltInCat) {
+          item(key = "add_list_address_row") {
+            val isFirst = catItems.isEmpty()
+            Surface(
+              color = colors.card,
+              shape = RoundedCornerShape(
+                topStart = if (isFirst) 16.dp else 0.dp,
+                topEnd = if (isFirst) 16.dp else 0.dp,
+                bottomStart = 16.dp,
+                bottomEnd = 16.dp
+              ),
+              border = BorderStroke(1.dp, colors.border),
+              modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            ) {
               Row(
                 modifier =
                   Modifier.fillMaxWidth()
@@ -159,28 +193,60 @@ fun FilterListsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
 
     val regionItems = grouped["Regions"].orEmpty()
     if (regionItems.isNotEmpty()) {
-      item(key = "header_regions") { SettingsSectionHeader("Regions") }
-      item(key = "regions_card") {
-        SettingsCard {
-          Row(
-            modifier =
-              Modifier.fillMaxWidth()
-                .clickable { regionsExpanded = !regionsExpanded }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Text("${regionItems.size} lists", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, modifier = Modifier.weight(1f))
-            Text(if (regionsExpanded) "Hide" else "Show", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-            Spacer(Modifier.width(4.dp))
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+      item(key = "header_regions") {
+        Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) {
+          SettingsSectionHeader("Regions")
+        }
+      }
+      item(key = "regions_toggle") {
+        Surface(
+          color = colors.card,
+          shape = RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = if (!regionsExpanded) 16.dp else 0.dp,
+            bottomEnd = if (!regionsExpanded) 16.dp else 0.dp
+          ),
+          border = BorderStroke(1.dp, colors.border),
+          modifier = Modifier.fillMaxWidth().padding(bottom = if (!regionsExpanded) 12.dp else 0.dp)
+        ) {
+          Column {
+            Row(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .clickable { regionsExpanded = !regionsExpanded }
+                  .padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text("${regionItems.size} lists", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, modifier = Modifier.weight(1f))
+              Text(if (regionsExpanded) "Hide" else "Show", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+              Spacer(Modifier.width(4.dp))
+              Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+            }
+            if (regionsExpanded) CardDivider()
           }
-          if (regionsExpanded) {
-            regionItems.forEach { fl ->
-              CardDivider()
+        }
+      }
+      if (regionsExpanded) {
+        itemsIndexed(regionItems, key = { _, fl -> "region_${fl.id}" }) { idx, fl ->
+          val isLast = idx == regionItems.lastIndex
+          Surface(
+            color = colors.card,
+            shape = RoundedCornerShape(
+              topStart = 0.dp,
+              topEnd = 0.dp,
+              bottomStart = if (isLast) 16.dp else 0.dp,
+              bottomEnd = if (isLast) 16.dp else 0.dp
+            ),
+            border = BorderStroke(1.dp, colors.border),
+            modifier = Modifier.fillMaxWidth().padding(bottom = if (isLast) 12.dp else 0.dp)
+          ) {
+            Column {
               FilterListToggleRow(
                 item = fl,
                 onToggle = { viewModel.toggleFilterList(fl) }
               )
+              if (!isLast) CardDivider()
             }
           }
         }
@@ -194,7 +260,7 @@ fun FilterListsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, colors.border),
         colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.card),
-        modifier = Modifier.fillMaxWidth().height(48.dp)
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).height(48.dp)
       ) {
         Icon(Icons.Outlined.Download, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
@@ -206,11 +272,13 @@ fun FilterListsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
       }
     }
 
-    item {
-      SettingsCaption(
-        "Lists come from the projects that make them: easylist.to, uBlock Origin and StevenBlack on GitHub.\n\n" +
-          "A list you turn on is downloaded to your phone from its authors. The list of lists comes from uBlock Origin, at a version a day old or more."
-      )
+    item(key = "filter_footer_caption") {
+      Box(modifier = Modifier.padding(top = 6.dp)) {
+        SettingsCaption(
+          "Lists come from the projects that make them: easylist.to, uBlock Origin and StevenBlack on GitHub.\n\n" +
+            "A list you turn on is downloaded to your phone from its authors. The list of lists comes from uBlock Origin, at a version a day old or more."
+        )
+      }
     }
   }
 }
@@ -325,16 +393,18 @@ fun SearchSourcesSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
   val onList = remember(filteredSources) { filteredSources.filter { it.enabled } }
   val offList = remember(filteredSources) { filteredSources.filter { !it.enabled } }
 
-  SettingsSubScaffold(title = "Search sources", onBack = onBack) {
+  SettingsSubScaffold(title = "Search sources", onBack = onBack, itemSpacing = 0.dp) {
     item {
-      SettingsCaption(
-        "UDM asks every source you turn on at the same time. Open a source to set which one wins when two return the same torrent."
-      )
+      Box(modifier = Modifier.padding(bottom = 10.dp)) {
+        SettingsCaption(
+          "UDM asks every source you turn on at the same time. Open a source to set which one wins when two return the same torrent."
+        )
+      }
     }
 
-    item { SettingsSectionHeader("What sources to show") }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("What sources to show") } }
     item {
-      SettingsCard {
+      SettingsCard(modifier = Modifier.padding(bottom = 10.dp)) {
         SettingsToggleRow(
           title = "Show adult sources",
           subtitle = "Hidden until you turn this on",
@@ -351,9 +421,9 @@ fun SearchSourcesSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
       }
     }
 
-    item { SettingsSectionHeader("How search behaves") }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("How search behaves") } }
     item {
-      SettingsCard {
+      SettingsCard(modifier = Modifier.padding(bottom = 10.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
           Text("Wait for slow sources", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, fontWeight = FontWeight.Medium)
           Spacer(Modifier.height(10.dp))
@@ -396,9 +466,9 @@ fun SearchSourcesSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
       }
     }
 
-    item { SettingsSectionHeader("Results") }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("Results") } }
     item {
-      SettingsCard {
+      SettingsCard(modifier = Modifier.padding(bottom = 6.dp)) {
         Column(modifier = Modifier.padding(16.dp)) {
           Text("Result name lines", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, fontWeight = FontWeight.Medium)
           Spacer(Modifier.height(10.dp))
@@ -414,12 +484,12 @@ fun SearchSourcesSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
         }
       }
     }
-    item { SettingsCaption("How many lines a long result name can use in Search.") }
+    item { Box(modifier = Modifier.padding(bottom = 10.dp)) { SettingsCaption("How many lines a long result name can use in Search.") } }
 
-    item { SettingsSectionHeader("Show sources for") }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("Show sources for") } }
     item {
       Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
       ) {
         listOf("All", "Movies", "TV", "Anime", "Music", "Apps", "Books").forEach { cat ->
@@ -428,43 +498,63 @@ fun SearchSourcesSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
       }
     }
 
-    item { SettingsSectionHeader("On · ${onList.size}") }
-    if (onList.isNotEmpty()) {
-      item {
-        SettingsCard {
-          onList.forEachIndexed { idx, src ->
-            SearchSourceRowItem(
-              indexText = "${idx + 1}",
-              src = src,
-              warnRisky = settings.warnRiskySources,
-              onToggle = { viewModel.toggleSearchSource(src) }
-            )
-            if (idx < onList.lastIndex) CardDivider(startPaddingDp = 52)
-          }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("On · ${onList.size}") } }
+    itemsIndexed(onList, key = { _, src -> "src_on_${src.id}" }) { idx, src ->
+      val isFirst = idx == 0
+      val isLast = idx == onList.lastIndex
+      Surface(
+        color = colors.card,
+        shape = RoundedCornerShape(
+          topStart = if (isFirst) 16.dp else 0.dp,
+          topEnd = if (isFirst) 16.dp else 0.dp,
+          bottomStart = if (isLast) 16.dp else 0.dp,
+          bottomEnd = if (isLast) 16.dp else 0.dp
+        ),
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth().padding(bottom = if (isLast) 12.dp else 0.dp)
+      ) {
+        Column {
+          SearchSourceRowItem(
+            indexText = "${idx + 1}",
+            src = src,
+            warnRisky = settings.warnRiskySources,
+            onToggle = { viewModel.toggleSearchSource(src) }
+          )
+          if (!isLast) CardDivider(startPaddingDp = 52)
         }
       }
     }
 
-    item { SettingsSectionHeader("Off") }
-    if (offList.isNotEmpty()) {
-      item {
-        SettingsCard {
-          offList.forEachIndexed { idx, src ->
-            SearchSourceRowItem(
-              indexText = null,
-              src = src,
-              warnRisky = settings.warnRiskySources,
-              onToggle = { viewModel.toggleSearchSource(src) }
-            )
-            if (idx < offList.lastIndex) CardDivider(startPaddingDp = 52)
-          }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("Off") } }
+    itemsIndexed(offList, key = { _, src -> "src_off_${src.id}" }) { idx, src ->
+      val isFirst = idx == 0
+      val isLast = idx == offList.lastIndex
+      Surface(
+        color = colors.card,
+        shape = RoundedCornerShape(
+          topStart = if (isFirst) 16.dp else 0.dp,
+          topEnd = if (isFirst) 16.dp else 0.dp,
+          bottomStart = if (isLast) 16.dp else 0.dp,
+          bottomEnd = if (isLast) 16.dp else 0.dp
+        ),
+        border = BorderStroke(1.dp, colors.border),
+        modifier = Modifier.fillMaxWidth().padding(bottom = if (isLast) 12.dp else 0.dp)
+      ) {
+        Column {
+          SearchSourceRowItem(
+            indexText = null,
+            src = src,
+            warnRisky = settings.warnRiskySources,
+            onToggle = { viewModel.toggleSearchSource(src) }
+          )
+          if (!isLast) CardDivider(startPaddingDp = 52)
         }
       }
     }
 
-    item { SettingsSectionHeader("Your own indexer") }
+    item { Box(modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)) { SettingsSectionHeader("Your own indexer") } }
     item {
-      SettingsCard(modifier = Modifier.clickable { showAddTorznabDialog = true }) {
+      SettingsCard(modifier = Modifier.padding(bottom = 10.dp).clickable { showAddTorznabDialog = true }) {
         Row(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
           Surface(color = colors.raised, shape = RoundedCornerShape(10.dp), modifier = Modifier.size(36.dp)) {
             Box(contentAlignment = Alignment.Center) {

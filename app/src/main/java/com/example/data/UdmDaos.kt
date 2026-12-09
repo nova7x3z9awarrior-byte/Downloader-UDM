@@ -259,3 +259,24 @@ interface BlockedPopupDao {
   @Query("DELETE FROM blocked_popups")
   suspend fun clearAll()
 }
+
+@Dao
+interface UserScriptDao {
+  @Query("SELECT * FROM user_scripts ORDER BY updatedAt DESC")
+  fun observeAll(): Flow<List<UserScriptEntity>>
+
+  @Query("SELECT * FROM user_scripts WHERE enabled = 1 AND approvedByUser = 1 ORDER BY id ASC")
+  suspend fun getEnabledApproved(): List<UserScriptEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsert(script: UserScriptEntity): Long
+
+  @Query("UPDATE user_scripts SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+  suspend fun setEnabled(id: Long, enabled: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+  @Query("UPDATE user_scripts SET approvedByUser = :approved, updatedAt = :updatedAt WHERE id = :id")
+  suspend fun setApproved(id: Long, approved: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+  @Query("DELETE FROM user_scripts WHERE id = :id")
+  suspend fun deleteById(id: Long)
+}

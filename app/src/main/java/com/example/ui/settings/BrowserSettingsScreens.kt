@@ -18,8 +18,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.OpenInBrowser
@@ -28,11 +30,15 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.WebAsset
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,11 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.UserScriptEntity
 import com.example.engine.FormatUtils
 import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.theme.LocalUdmColors
@@ -146,6 +154,13 @@ fun BrowserRootSubScreen(
           title = "More",
           subtitle = moreSummary,
           onClick = { onNavigate(SettingsDest.BROWSER_MORE) }
+        )
+        CardDivider(startPaddingDp = 64)
+        SettingsNavRow(
+          icon = Icons.Outlined.Code,
+          title = "User scripts",
+          subtitle = "Experimental per-site scripts",
+          onClick = { onNavigate(SettingsDest.BROWSER_USER_SCRIPTS) }
         )
       }
     }
@@ -265,8 +280,20 @@ fun BrowserGeneralSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
     item {
       SettingsCard {
         Column(modifier = Modifier.padding(16.dp)) {
-          Text("Text size", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, fontWeight = FontWeight.Medium)
-          Spacer(Modifier.height(10.dp))
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Text size", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, fontWeight = FontWeight.Medium)
+            Text("${settings.textSizePercent}%", style = MaterialTheme.typography.labelLarge, color = colors.accent, fontWeight = FontWeight.SemiBold)
+          }
+          Spacer(Modifier.height(6.dp))
+          Slider(
+            value = settings.textSizePercent.toFloat().coerceIn(50f, 200f),
+            onValueChange = { v -> viewModel.updateSettings { it.copy(textSizePercent = v.toInt().coerceIn(50, 200)) } },
+            valueRange = 50f..200f,
+            steps = 14,
+            colors = SliderDefaults.colors(thumbColor = colors.accent, activeTrackColor = colors.accent),
+            modifier = Modifier.fillMaxWidth().testTag("text_size_slider")
+          )
+          Spacer(Modifier.height(8.dp))
           FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(80, 90, 100, 115, 130, 150, 175, 200).forEach { pct ->
               UdmOptionPill(
@@ -361,6 +388,20 @@ fun BrowserPrivacySubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
           subtitle = "Stop cross-site script redirects and tracking bounce URLs.",
           checked = settings.redirectProtection,
           onCheckedChange = { v -> viewModel.updateSettings { it.copy(redirectProtection = v) } }
+        )
+        CardDivider()
+        SettingsToggleRow(
+          title = "Remove tracking parameters from URLs",
+          subtitle = "Strip utm_*, fbclid, gclid, and similar trackers while keeping auth and media tokens.",
+          checked = settings.stripTrackingParams,
+          onCheckedChange = { v -> viewModel.updateSettings { it.copy(stripTrackingParams = v) } }
+        )
+        CardDivider()
+        SettingsToggleRow(
+          title = "Send Global Privacy Control (Sec-GPC)",
+          subtitle = "Signal websites not to sell or share your data.",
+          checked = settings.sendGpcSignal,
+          onCheckedChange = { v -> viewModel.updateSettings { it.copy(sendGpcSignal = v) } }
         )
       }
     }
@@ -584,8 +625,10 @@ fun BrowserBlockedPopupsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BrowserMoreSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
+  val colors = LocalUdmColors.current
   val settings by viewModel.settings.collectAsStateWithLifecycle()
   SettingsSubScaffold(title = "More", onBack = onBack) {
     item { SettingsSectionHeader("Found files") }
@@ -597,6 +640,22 @@ fun BrowserMoreSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
           checked = settings.hideSmallDetectedFiles,
           onCheckedChange = { v -> viewModel.updateSettings { it.copy(hideSmallDetectedFiles = v) } }
         )
+        CardDivider()
+        Column(modifier = Modifier.padding(16.dp)) {
+          Text("Default category in Files", style = MaterialTheme.typography.bodyLarge, color = colors.textPrimary, fontWeight = FontWeight.Medium)
+          Spacer(Modifier.height(4.dp))
+          Text("Initial filter selected when opening detected page files.", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+          Spacer(Modifier.height(10.dp))
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Video", "All", "Image", "Audio").forEach { cat ->
+              UdmOptionPill(
+                label = cat,
+                selected = settings.defaultFilesFilter.equals(cat, ignoreCase = true),
+                onClick = { viewModel.updateSettings { it.copy(defaultFilesFilter = cat) } }
+              )
+            }
+          }
+        }
       }
     }
 
@@ -621,6 +680,165 @@ fun BrowserMoreSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
           checked = settings.pullToRefreshEnabled,
           onCheckedChange = { v -> viewModel.updateSettings { it.copy(pullToRefreshEnabled = v) } }
         )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun BrowserUserScriptsSubScreen(viewModel: UdmViewModel, onBack: () -> Unit) {
+  val colors = LocalUdmColors.current
+  val scripts by viewModel.userScripts.collectAsStateWithLifecycle()
+  var editingScript by remember { mutableStateOf<UserScriptEntity?>(null) }
+  var showEditor by remember { mutableStateOf(false) }
+  var name by remember { mutableStateOf("") }
+  var matchPattern by remember { mutableStateOf("") }
+  var scriptCode by remember { mutableStateOf("") }
+  var approveNow by remember { mutableStateOf(true) }
+  var validationError by remember { mutableStateOf<String?>(null) }
+
+  if (showEditor) {
+    AlertDialog(
+      onDismissRequest = { showEditor = false },
+      containerColor = colors.card,
+      title = { Text(if (editingScript == null) "New user script" else "Edit user script", color = colors.textPrimary) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+            value = name,
+            onValueChange = { name = it; validationError = null },
+            label = { Text("Script name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("user_script_name_input")
+          )
+          OutlinedTextField(
+            value = matchPattern,
+            onValueChange = { matchPattern = it; validationError = null },
+            label = { Text("Site pattern (e.g. https://example.com/*)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("user_script_pattern_input")
+          )
+          OutlinedTextField(
+            value = scriptCode,
+            onValueChange = { scriptCode = it; validationError = null },
+            label = { Text("JavaScript") },
+            minLines = 4,
+            maxLines = 8,
+            modifier = Modifier.fillMaxWidth().testTag("user_script_code_input")
+          )
+          SettingsToggleRow(
+            title = "Approve script to run",
+            subtitle = "Only approved scripts run on matching sites.",
+            checked = approveNow,
+            onCheckedChange = { approveNow = it }
+          )
+          validationError?.let { err ->
+            Text(err, color = colors.error, style = MaterialTheme.typography.bodySmall)
+          }
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showEditor = false }) { Text("Cancel", color = colors.textSecondary) }
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val res =
+              viewModel.saveUserScript(
+                id = editingScript?.id ?: 0L,
+                name = name,
+                matchPattern = matchPattern,
+                scriptCode = scriptCode,
+                enabled = editingScript?.enabled ?: true,
+                approvedByUser = approveNow
+              )
+            if (res.isValid) {
+              showEditor = false
+            } else {
+              validationError = res.errorMessage ?: "Invalid user script"
+            }
+          },
+          modifier = Modifier.testTag("user_script_save_button")
+        ) { Text("Save", color = colors.accent) }
+      }
+    )
+  }
+
+  SettingsSubScaffold(title = "User scripts", onBack = onBack) {
+    item {
+      SettingsCard {
+        Column(modifier = Modifier.padding(16.dp)) {
+          Text("Experimental custom scripts", style = MaterialTheme.typography.titleSmall, color = colors.warning)
+          Spacer(Modifier.height(4.dp))
+          Text(
+            "User scripts run only on pages matching an explicit site pattern. Untrusted scripts must be explicitly approved before execution.",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary
+          )
+          Spacer(Modifier.height(10.dp))
+          Button(
+            onClick = {
+              editingScript = null
+              name = ""
+              matchPattern = "https://"
+              scriptCode = ""
+              approveNow = true
+              validationError = null
+              showEditor = true
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+            modifier = Modifier.testTag("add_user_script_button")
+          ) { Text("Add user script") }
+        }
+      }
+    }
+
+    if (scripts.isEmpty()) {
+      item {
+        SettingsCard {
+          Text(
+            "No user scripts added yet.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textSecondary,
+            modifier = Modifier.padding(16.dp)
+          )
+        }
+      }
+    } else {
+      items(scripts, key = { it.id }) { s ->
+        SettingsCard {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(s.name, color = colors.textPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(s.matchPattern, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
+              IconButton(
+                onClick = {
+                  editingScript = s
+                  name = s.name
+                  matchPattern = s.matchPattern
+                  scriptCode = s.scriptCode
+                  approveNow = s.approvedByUser
+                  validationError = null
+                  showEditor = true
+                }
+              ) { Icon(Icons.Outlined.Edit, contentDescription = "Edit script", tint = colors.textSecondary) }
+              IconButton(onClick = { viewModel.deleteUserScript(s.id) }) {
+                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete script", tint = colors.error)
+              }
+              UdmToggleSwitch(checked = s.enabled, onCheckedChange = { viewModel.toggleUserScript(s) })
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              UdmOptionPill(
+                label = if (s.approvedByUser) "Approved" else "Needs approval",
+                selected = s.approvedByUser,
+                onClick = { viewModel.setUserScriptApproved(s.id, !s.approvedByUser) }
+              )
+            }
+          }
+        }
       }
     }
   }

@@ -54,6 +54,9 @@ data class UdmSettings(
   val startPageShowBookmarks: Boolean = true,
   val saveBrowserHistory: Boolean = true,
   val hideSmallDetectedFiles: Boolean = true,
+  val defaultFilesFilter: String = "Video", // Video, All, Image, Audio
+  val stripTrackingParams: Boolean = true,
+  val sendGpcSignal: Boolean = true,
   val filterListsLastCheckedAt: Long = 0L,
   // Adding and finishing & Transfers
   val addWithoutAsking: Boolean = false,
@@ -79,7 +82,7 @@ data class UdmSettings(
   // Storage & Torrents
   val storageTreeUri: String = "",
   val storageDisplayPath: String = "Download/UDM",
-  val sortByTypeSubfolders: Boolean = false,
+  val sortByTypeSubfolders: Boolean = true,
   val seedRatioLimit: String = "1.5",
   val seedTimeMinutes: Int = 60,
   // Search sources
@@ -148,6 +151,9 @@ class SettingsDataStore(private val context: Context) {
     val START_BOOKMARKS = booleanPreferencesKey("start_bookmarks")
     val SAVE_HISTORY = booleanPreferencesKey("save_history")
     val HIDE_SMALL_FILES = booleanPreferencesKey("hide_small_files")
+    val DEFAULT_FILES_FILTER = stringPreferencesKey("default_files_filter")
+    val STRIP_TRACKING_PARAMS = booleanPreferencesKey("strip_tracking_params")
+    val SEND_GPC_SIGNAL = booleanPreferencesKey("send_gpc_signal")
     val FILTER_CHECKED_AT = longPreferencesKey("filter_checked_at")
     val ADD_WITHOUT_ASKING = booleanPreferencesKey("add_without_asking")
     val OFFER_COPIED_LINKS = booleanPreferencesKey("offer_copied_links")
@@ -236,6 +242,9 @@ class SettingsDataStore(private val context: Context) {
       startPageShowBookmarks = p[Keys.START_BOOKMARKS] ?: true,
       saveBrowserHistory = p[Keys.SAVE_HISTORY] ?: true,
       hideSmallDetectedFiles = p[Keys.HIDE_SMALL_FILES] ?: true,
+      defaultFilesFilter = p[Keys.DEFAULT_FILES_FILTER] ?: "Video",
+      stripTrackingParams = p[Keys.STRIP_TRACKING_PARAMS] ?: true,
+      sendGpcSignal = p[Keys.SEND_GPC_SIGNAL] ?: true,
       filterListsLastCheckedAt = p[Keys.FILTER_CHECKED_AT] ?: 0L,
       addWithoutAsking = p[Keys.ADD_WITHOUT_ASKING] ?: false,
       offerCopiedLinks = p[Keys.OFFER_COPIED_LINKS] ?: true,
@@ -258,7 +267,7 @@ class SettingsDataStore(private val context: Context) {
       ytDlpLastCheckedAt = p[Keys.YTDLP_CHECKED_AT] ?: 0L,
       storageTreeUri = p[Keys.STORAGE_URI] ?: "",
       storageDisplayPath = p[Keys.STORAGE_DISPLAY] ?: "Download/UDM",
-      sortByTypeSubfolders = p[Keys.SORT_BY_TYPE] ?: false,
+      sortByTypeSubfolders = p[Keys.SORT_BY_TYPE] ?: true,
       seedRatioLimit = p[Keys.SEED_RATIO] ?: "1.5",
       seedTimeMinutes = p[Keys.SEED_TIME] ?: 60,
       showAdultSources = p[Keys.SHOW_ADULT_SOURCES] ?: false,
@@ -323,6 +332,9 @@ class SettingsDataStore(private val context: Context) {
       p[Keys.START_BOOKMARKS] = next.startPageShowBookmarks
       p[Keys.SAVE_HISTORY] = next.saveBrowserHistory
       p[Keys.HIDE_SMALL_FILES] = next.hideSmallDetectedFiles
+      p[Keys.DEFAULT_FILES_FILTER] = next.defaultFilesFilter
+      p[Keys.STRIP_TRACKING_PARAMS] = next.stripTrackingParams
+      p[Keys.SEND_GPC_SIGNAL] = next.sendGpcSignal
       p[Keys.FILTER_CHECKED_AT] = next.filterListsLastCheckedAt
       p[Keys.ADD_WITHOUT_ASKING] = next.addWithoutAsking
       p[Keys.OFFER_COPIED_LINKS] = next.offerCopiedLinks

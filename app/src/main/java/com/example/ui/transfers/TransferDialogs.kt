@@ -478,6 +478,91 @@ fun TransferPropertiesDialog(
 }
 
 @Composable
+fun RemoveTransferConfirmDialog(
+  item: DownloadEntity,
+  initialDeleteFile: Boolean,
+  onDismiss: () -> Unit,
+  onConfirm: (deleteFile: Boolean) -> Unit
+) {
+  val colors = LocalUdmColors.current
+  val hasFileOnDisk = item.filePath.isNotBlank()
+  var deleteFile by remember(item.id, initialDeleteFile) {
+    mutableStateOf(initialDeleteFile && hasFileOnDisk)
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = colors.card,
+    modifier = Modifier.testTag("remove_transfer_dialog"),
+    title = {
+      Text(
+        text = if (item.status.isCompleted) "Remove download?" else "Cancel & remove transfer?",
+        color = colors.textPrimary
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+          text =
+            if (item.status.isCompleted) {
+              "Remove \"${item.title}\" from the transfer list?"
+            } else {
+              "Stop \"${item.title}\" and remove it from the transfer list?"
+            },
+          style = MaterialTheme.typography.bodySmall,
+          color = colors.textSecondary
+        )
+        if (hasFileOnDisk) {
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .clickable { deleteFile = !deleteFile }
+                .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Checkbox(
+              checked = deleteFile,
+              onCheckedChange = { deleteFile = it },
+              colors =
+                CheckboxDefaults.colors(
+                  checkedColor = colors.error,
+                  checkmarkColor = colors.onAccent
+                ),
+              modifier = Modifier.testTag("remove_transfer_delete_checkbox")
+            )
+            Text(
+              text =
+                if (item.status.isCompleted) "Also delete file from storage"
+                else "Also delete partial file",
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.textPrimary
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(deleteFile) },
+        colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.textPrimary),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.testTag("remove_transfer_confirm_button")
+      ) {
+        Text(if (deleteFile) "Delete & Remove" else "Remove", fontWeight = FontWeight.SemiBold)
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier.testTag("remove_transfer_cancel_button")
+      ) {
+        Text("Cancel", color = colors.textSecondary)
+      }
+    }
+  )
+}
+
+@Composable
 private fun PropRow(label: String, value: String) {
   val colors = LocalUdmColors.current
   Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

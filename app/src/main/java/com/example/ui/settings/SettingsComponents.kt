@@ -61,6 +61,7 @@ enum class SettingsDest(val title: String) {
   BROWSER_MORE("More"),
   BROWSER_BOOKMARKS("Bookmarks"),
   BROWSER_HISTORY("History"),
+  BROWSER_USER_SCRIPTS("User scripts"),
   NOTIFICATIONS("Notifications"),
   BACKUP("Backup and restore"),
   SEARCH_SOURCES("Search sources"),
@@ -81,6 +82,7 @@ enum class SettingsDest(val title: String) {
 fun SettingsSubScaffold(
   title: String,
   onBack: () -> Unit,
+  itemSpacing: androidx.compose.ui.unit.Dp = 12.dp,
   content: LazyListScope.() -> Unit
 ) {
   val colors = LocalUdmColors.current
@@ -111,7 +113,7 @@ fun SettingsSubScaffold(
     LazyColumn(
       modifier = Modifier.fillMaxSize(),
       contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+      verticalArrangement = Arrangement.spacedBy(itemSpacing),
       content = content
     )
   }

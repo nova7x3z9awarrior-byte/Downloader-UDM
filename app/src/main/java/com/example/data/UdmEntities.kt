@@ -19,6 +19,7 @@ enum class TransferStatus(val label: String, val isActive: Boolean, val isTermin
   QUEUED("Queued", true, false),
   DOWNLOADING("Downloading", true, false),
   SEEDING("Seeding", true, false),
+  PAUSING("Pausing", false, false),
   PAUSED("Paused", false, false),
   VERIFYING("Verifying", true, false),
   CHECKING("Checking", true, false),
@@ -40,6 +41,7 @@ data class DownloadEntity(
   @PrimaryKey val id: String,
   val title: String,
   val url: String,
+  val originalUrl: String = "",
   val sourcePageUrl: String = "",
   val referer: String = "",
   val userAgent: String = "",
@@ -213,4 +215,15 @@ data class BlockedPopupLogEntity(
   val targetUrl: String,
   val reason: String,
   val blockedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "user_scripts")
+data class UserScriptEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val name: String,
+  val matchPattern: String,
+  val scriptCode: String,
+  val enabled: Boolean = true,
+  val approvedByUser: Boolean = false,
+  val updatedAt: Long = System.currentTimeMillis()
 )

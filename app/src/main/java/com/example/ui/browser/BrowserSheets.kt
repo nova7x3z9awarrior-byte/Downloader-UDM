@@ -1,7 +1,9 @@
 package com.example.ui.browser
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,11 +18,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,12 +49,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -55,9 +72,28 @@ import com.example.data.SavedCredentialEntity
 import com.example.data.SecureCrypto
 import com.example.engine.DetectedMediaItem
 import com.example.engine.FormatUtils
+import com.example.engine.MediaSniffer
 import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.theme.LocalUdmColors
 import com.example.ui.theme.SpaceMonoFontFamily
+
+enum class ContextTargetType {
+  LINK,
+  IMAGE,
+  LINK_IMAGE,
+  VIDEO,
+  AUDIO
+}
+
+data class WebViewContextTarget(
+  val type: ContextTargetType,
+  val linkUrl: String = "",
+  val mediaUrl: String = "",
+  val title: String = ""
+) {
+  val primaryUrl: String
+    get() = linkUrl.ifBlank { mediaUrl }
+}
 
 @Composable
 fun BookmarksDialog(
@@ -301,39 +337,245 @@ fun PasswordManagerDialog(
 }
 
 @Composable
+fun WebViewContextMenuDialog(
+  target: WebViewContextTarget,
+  onDismiss: () -> Unit,
+  onOpenNewTab: (String) -> Unit,
+  onOpenBackgroundTab: (String) -> Unit,
+  onCopyLink: (String) -> Unit,
+  onDownloadUrl: (String, String) -> Unit,
+  onShareLink: (String) -> Unit
+) {
+  val colors = LocalUdmColors.current
+  val displayUrl = target.primaryUrl
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false)
+  ) {
+    Surface(
+      color = colors.card,
+      shape = RoundedCornerShape(22.dp),
+      border = BorderStroke(1.dp, colors.border),
+      modifier =
+        Modifier.fillMaxWidth()
+          .padding(horizontal = 16.dp)
+          .widthIn(max = 460.dp)
+          .testTag("webview_context_menu_dialog")
+    ) {
+      Column(modifier = Modifier.padding(vertical = 18.dp, horizontal = 18.dp)) {
+        Text(
+          text = displayUrl,
+          color = colors.textPrimary,
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis
+        )
+
+        Spacer(Modifier.height(14.dp))
+
+        when (target.type) {
+          ContextTargetType.LINK,
+          ContextTargetType.LINK_IMAGE -> {
+            ContextMenuOptionRow(Icons.Default.Add, "Open in new tab", "ctx_open_new_tab") {
+              onOpenNewTab(target.linkUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.AutoMirrored.Filled.OpenInNew, "Open in background tab", "ctx_open_bg_tab") {
+              onOpenBackgroundTab(target.linkUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.ContentCopy, "Copy link", "ctx_copy_link") {
+              onCopyLink(target.linkUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Download, "Download link", "ctx_download_link") {
+              onDownloadUrl(target.linkUrl, "application/octet-stream")
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Share, "Share link", "ctx_share_link") {
+              onShareLink(target.linkUrl)
+              onDismiss()
+            }
+            if (target.type == ContextTargetType.LINK_IMAGE && target.mediaUrl.isNotBlank()) {
+              ContextMenuOptionRow(Icons.Default.Download, "Download image", "ctx_download_image") {
+                onDownloadUrl(target.mediaUrl, "image/jpeg")
+                onDismiss()
+              }
+            }
+          }
+
+          ContextTargetType.IMAGE -> {
+            ContextMenuOptionRow(Icons.Default.Add, "Open image in new tab", "ctx_open_new_tab") {
+              onOpenNewTab(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Download, "Download image", "ctx_download_image") {
+              onDownloadUrl(target.mediaUrl, "image/jpeg")
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.ContentCopy, "Copy image link", "ctx_copy_link") {
+              onCopyLink(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Share, "Share image link", "ctx_share_link") {
+              onShareLink(target.mediaUrl)
+              onDismiss()
+            }
+          }
+
+          ContextTargetType.VIDEO -> {
+            ContextMenuOptionRow(Icons.Default.Download, "Download video", "ctx_download_video") {
+              onDownloadUrl(target.mediaUrl, "video/mp4")
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Add, "Open video in new tab", "ctx_open_new_tab") {
+              onOpenNewTab(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.ContentCopy, "Copy video link", "ctx_copy_link") {
+              onCopyLink(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Share, "Share video link", "ctx_share_link") {
+              onShareLink(target.mediaUrl)
+              onDismiss()
+            }
+          }
+
+          ContextTargetType.AUDIO -> {
+            ContextMenuOptionRow(Icons.Default.Download, "Download audio", "ctx_download_audio") {
+              onDownloadUrl(target.mediaUrl, "audio/mpeg")
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Add, "Open audio in new tab", "ctx_open_new_tab") {
+              onOpenNewTab(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.ContentCopy, "Copy audio link", "ctx_copy_link") {
+              onCopyLink(target.mediaUrl)
+              onDismiss()
+            }
+            ContextMenuOptionRow(Icons.Default.Share, "Share audio link", "ctx_share_link") {
+              onShareLink(target.mediaUrl)
+              onDismiss()
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ContextMenuOptionRow(
+  icon: ImageVector,
+  label: String,
+  tag: String,
+  onClick: () -> Unit
+) {
+  val colors = LocalUdmColors.current
+  Row(
+    modifier =
+      Modifier.fillMaxWidth()
+        .clip(RoundedCornerShape(12.dp))
+        .clickable(onClick = onClick)
+        .padding(vertical = 8.dp, horizontal = 4.dp)
+        .testTag(tag),
+    verticalAlignment = Alignment.CenterVertically
+  ) {
+    Surface(
+      color = colors.raised,
+      shape = RoundedCornerShape(10.dp),
+      border = BorderStroke(1.dp, colors.border.copy(alpha = 0.7f)),
+      modifier = Modifier.size(38.dp)
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = icon,
+          contentDescription = null,
+          tint = colors.textSecondary,
+          modifier = Modifier.size(19.dp)
+        )
+      }
+    }
+    Spacer(Modifier.width(14.dp))
+    Text(
+      text = label,
+      color = colors.textPrimary,
+      style = MaterialTheme.typography.bodyLarge,
+      fontSize = 15.sp,
+      modifier = Modifier.weight(1f)
+    )
+    Icon(
+      imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+      contentDescription = null,
+      tint = colors.textSecondary,
+      modifier = Modifier.size(18.dp)
+    )
+  }
+}
+
+@Composable
 fun DetectedMediaDownloadsDialog(
   mediaItems: List<DetectedMediaItem>,
+  defaultFilesFilter: String = "Video",
   hideSmallFiles: Boolean = true,
   isScanning: Boolean,
   canScan: Boolean,
+  onToggleHideSmallFiles: (Boolean) -> Unit = {},
+  onDismissItem: (DetectedMediaItem) -> Unit = {},
+  onClearAll: () -> Unit = {},
   onRescan: () -> Unit,
   onDismiss: () -> Unit,
   onDownloadMedia: (DetectedMediaItem) -> Unit
 ) {
   val colors = LocalUdmColors.current
-  var showSmallOverride by remember { mutableStateOf(false) }
-  val hiddenCount =
-    remember(mediaItems, hideSmallFiles) {
-      if (!hideSmallFiles) 0
-      else mediaItems.count { item ->
-        val threshold = if (item.mimeType.startsWith("image/", true)) 51_200L else 1_048_576L
-        item.sizeBytes in 1L until threshold
+  var selectedCategory by remember(defaultFilesFilter) {
+    mutableStateOf(
+      when (defaultFilesFilter.trim().lowercase()) {
+        "all" -> "All"
+        "image" -> "Image"
+        "audio" -> "Audio"
+        else -> "Video"
       }
+    )
+  }
+
+  val sizeFilteredItems =
+    remember(mediaItems, mediaItems.size, hideSmallFiles) {
+      if (!hideSmallFiles) mediaItems
+      else mediaItems.filterNot { MediaSniffer.isSmallMediaItem(it) }
     }
-  val sortedMedia =
-    remember(mediaItems, hideSmallFiles, showSmallOverride) {
-      mediaItems
-        .filter { item ->
-          if (!hideSmallFiles || showSmallOverride || item.sizeBytes <= 0L) true
-          else {
-            val threshold = if (item.mimeType.startsWith("image/", true)) 51_200L else 1_048_576L
-            item.sizeBytes >= threshold
-          }
+  val listState = rememberLazyListState()
+  LaunchedEffect(selectedCategory) {
+    listState.scrollToItem(0)
+  }
+
+  val videoItems = remember(sizeFilteredItems) {
+    sizeFilteredItems.filter { !it.isImage && !it.isAudio }
+  }
+  val imageItems = remember(sizeFilteredItems) {
+    sizeFilteredItems.filter { it.isImage }
+  }
+  val audioItems = remember(sizeFilteredItems) {
+    sizeFilteredItems.filter { it.isAudio && !it.isImage }
+  }
+
+  val displayedItems =
+    remember(selectedCategory, sizeFilteredItems, videoItems, imageItems, audioItems) {
+      val base =
+        when (selectedCategory) {
+          "Video" -> videoItems
+          "Image" -> imageItems
+          "Audio" -> audioItems
+          else -> sizeFilteredItems
         }
-        .sortedWith(
-          compareByDescending<DetectedMediaItem> { qualitySortScore(it.qualityHint) }
-            .thenByDescending { it.detectedAt }
-        )
+      base.sortedWith(
+        compareByDescending<DetectedMediaItem> { qualitySortScore(it.qualityHint) }
+          .thenByDescending { it.detectedAt }
+      )
     }
 
   Dialog(
@@ -342,76 +584,140 @@ fun DetectedMediaDownloadsDialog(
   ) {
     Surface(
       color = colors.card,
-      shape = RoundedCornerShape(18.dp),
+      shape = RoundedCornerShape(22.dp),
       border = BorderStroke(1.dp, colors.border),
       modifier =
         Modifier.fillMaxWidth()
-          .padding(horizontal = 20.dp)
+          .padding(horizontal = 16.dp)
           .widthIn(max = 520.dp)
           .testTag("detected_media_downloads_dialog")
     ) {
       Column(modifier = Modifier.padding(18.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
+          verticalAlignment = Alignment.Top,
           horizontalArrangement = Arrangement.SpaceBetween
         ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-          ) {
-            Surface(
-              color = colors.accentContainer,
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
-              modifier = Modifier.size(34.dp)
-            ) {
-              Box(contentAlignment = Alignment.Center) {
-                Icon(
-                  imageVector = UdmPixelIcons.DownloadArrow,
-                  contentDescription = null,
-                  tint = colors.accent,
-                  modifier = Modifier.size(18.dp)
-                )
-              }
-            }
+          Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = "Downloads",
-              style = MaterialTheme.typography.titleMedium,
+              text = "Files",
+              style = MaterialTheme.typography.headlineSmall,
               color = colors.textPrimary,
               fontWeight = FontWeight.Bold
             )
-            if (sortedMedia.isNotEmpty()) {
-              Surface(
-                color = colors.raised,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, colors.border)
-              ) {
-                Text(
-                  text = sortedMedia.size.toString(),
-                  color = colors.downloadActivity,
-                  style = MaterialTheme.typography.labelSmall.copy(fontFamily = SpaceMonoFontFamily),
-                  fontWeight = FontWeight.Bold,
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                )
-              }
-            }
-          }
-          if (isScanning) {
-            CircularProgressIndicator(
-              color = colors.downloadActivity,
-              strokeWidth = 2.dp,
-              modifier = Modifier.size(18.dp)
+            Spacer(Modifier.height(2.dp))
+            Text(
+              text = "${sizeFilteredItems.size} found on this page",
+              style = MaterialTheme.typography.bodyMedium,
+              color = colors.textSecondary
             )
+          }
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            if (isScanning) {
+              CircularProgressIndicator(
+                color = colors.accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp)
+              )
+              Spacer(Modifier.width(8.dp))
+            }
+            IconButton(
+              onClick = onDismiss,
+              modifier = Modifier.size(34.dp).testTag("files_dialog_close")
+            ) {
+              Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Close",
+                tint = colors.textSecondary,
+                modifier = Modifier.size(18.dp)
+              )
+            }
           }
         }
 
         Spacer(Modifier.height(14.dp))
 
-        if (sortedMedia.isEmpty()) {
+        // Filter Chips Row + Clear button
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Row(
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            FilesFilterChip(
+              label = "All",
+              count = sizeFilteredItems.size,
+              selected = selectedCategory == "All",
+              onClick = { selectedCategory = "All" },
+              modifier = Modifier.testTag("files_filter_all")
+            )
+            FilesFilterChip(
+              label = "Video",
+              count = videoItems.size,
+              selected = selectedCategory == "Video",
+              onClick = { selectedCategory = "Video" },
+              modifier = Modifier.testTag("files_filter_video")
+            )
+            FilesFilterChip(
+              label = "Image",
+              count = if (imageItems.isNotEmpty() || selectedCategory == "Image") imageItems.size else null,
+              selected = selectedCategory == "Image",
+              onClick = { selectedCategory = "Image" },
+              modifier = Modifier.testTag("files_filter_image")
+            )
+            FilesFilterChip(
+              label = "Audio",
+              count = if (audioItems.isNotEmpty() || selectedCategory == "Audio") audioItems.size else null,
+              selected = selectedCategory == "Audio",
+              onClick = { selectedCategory = "Audio" },
+              modifier = Modifier.testTag("files_filter_audio")
+            )
+          }
+          if (mediaItems.isNotEmpty()) {
+            Text(
+              text = "Clear",
+              color = colors.error,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 14.sp,
+              modifier =
+                Modifier.clip(RoundedCornerShape(10.dp))
+                  .clickable(onClick = onClearAll)
+                  .padding(horizontal = 10.dp, vertical = 6.dp)
+                  .testTag("files_clear_button")
+            )
+          }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Hide small files pill toggle matching screenshot
+        Surface(
+          color = if (hideSmallFiles) colors.accentContainer else colors.raised,
+          shape = RoundedCornerShape(22.dp),
+          border = BorderStroke(1.5.dp, if (hideSmallFiles) colors.accent else colors.border),
+          modifier =
+            Modifier.clip(RoundedCornerShape(22.dp))
+              .clickable { onToggleHideSmallFiles(!hideSmallFiles) }
+              .testTag("files_hide_small_toggle")
+        ) {
+          Text(
+            text = "Hide small files",
+            color = if (hideSmallFiles) colors.accent else colors.textSecondary,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+          )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        if (displayedItems.isEmpty()) {
           Surface(
             color = colors.raised,
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, colors.border),
             modifier = Modifier.fillMaxWidth()
           ) {
@@ -427,15 +733,21 @@ fun DetectedMediaDownloadsDialog(
                 modifier = Modifier.size(26.dp)
               )
               Text(
-                text = if (isScanning) "Scanning page for downloads..." else "No downloads detected yet",
+                text =
+                  when {
+                    isScanning -> "Scanning page for files..."
+                    mediaItems.isNotEmpty() && selectedCategory != "All" ->
+                      "No ${selectedCategory.lowercase()} files matched"
+                    else -> "No files detected yet"
+                  },
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textPrimary,
                 fontWeight = FontWeight.SemiBold
               )
               Text(
                 text =
-                  if (canScan) "Start playing a video or audio on the page, or tap Scan."
-                  else "Open a webpage first to detect downloadable videos or audio.",
+                  if (canScan) "Start playback or scroll the page, then tap Scan again."
+                  else "Open a webpage first to detect downloadable files.",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary
               )
@@ -443,162 +755,190 @@ fun DetectedMediaDownloadsDialog(
           }
         } else {
           LazyColumn(
-            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            state = listState,
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 330.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
           ) {
-            items(sortedMedia, key = { it.url }) { m ->
-              val qualityLabel =
-                m.qualityHint.ifBlank {
-                  m.extension.uppercase().ifBlank { if (m.isAudio) "AUDIO" else "VIDEO" }
-                }
-              val formatLabel = m.extension.uppercase().ifBlank { if (m.isStream) "STREAM" else "FILE" }
-              val sizeLabel =
+            itemsIndexed(displayedItems, key = { _, m -> m.url }) { index, m ->
+              val iconVec =
                 when {
-                  m.sizeBytes > 0L -> FormatUtils.formatBytes(m.sizeBytes)
+                  m.isImage -> Icons.Default.Image
+                  m.isAudio -> Icons.Default.AudioFile
+                  m.isStream -> Icons.Default.Cast
+                  else -> Icons.Default.VideoFile
+                }
+              val sizeText =
+                when {
+                  m.sizeBytes > 0L -> "~${FormatUtils.formatBytes(m.sizeBytes)}"
                   m.isStream -> "Stream"
-                  else -> "Direct"
+                  else -> m.extension.uppercase().ifBlank { "File" }
+                }
+              val qualityText =
+                m.qualityHint.ifBlank {
+                  m.extension.uppercase().ifBlank {
+                    when {
+                      m.isImage -> "IMG"
+                      m.isAudio -> "AUDIO"
+                      else -> "VIDEO"
+                    }
+                  }
+                }
+              val sourceLabel =
+                m.serverIdentity.takeIf { it.isNotBlank() && it != "default" && it != "page" }
+                  ?: runCatching { android.net.Uri.parse(m.url).host.orEmpty().removePrefix("www.") }.getOrDefault("")
+              val subtitleText =
+                buildString {
+                  append(sizeText)
+                  if (qualityText.isNotBlank()) {
+                    append(" · ")
+                    append(qualityText)
+                  }
+                  if (sourceLabel.isNotBlank()) {
+                    append(" · ")
+                    append(sourceLabel)
+                  }
                 }
 
-              Surface(
-                color = colors.raised,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, colors.border),
+              Row(
                 modifier =
                   Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable {
                       onDownloadMedia(m)
                       onDismiss()
                     }
-                    .testTag("detected_media_popup_item")
+                    .padding(vertical = 2.dp)
+                    .testTag("detected_media_popup_item"),
+                verticalAlignment = Alignment.CenterVertically
               ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                  verticalAlignment = Alignment.CenterVertically
+                Surface(
+                  color = colors.raised,
+                  shape = RoundedCornerShape(12.dp),
+                  border = BorderStroke(1.dp, colors.border),
+                  modifier = Modifier.size(42.dp)
                 ) {
-                  Surface(
-                    color = colors.card,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier.size(38.dp)
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = if (m.isAudio) Icons.Default.AudioFile else Icons.Default.VideoFile,
-                        contentDescription = null,
-                        tint = colors.downloadActivity,
-                        modifier = Modifier.size(19.dp)
-                      )
-                    }
-                  }
-
-                  Spacer(Modifier.width(10.dp))
-
-                  Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                  ) {
-                    Text(
-                      text = m.title,
-                      color = colors.textPrimary,
-                      style = MaterialTheme.typography.bodyMedium,
-                      fontWeight = FontWeight.SemiBold,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis
+                  Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                      imageVector = iconVec,
+                      contentDescription = null,
+                      tint = colors.textSecondary,
+                      modifier = Modifier.size(20.dp)
                     )
-
-                    // Lower section with quality pill prominently shown alongside format & size
-                    Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                      Surface(
-                        color = colors.accentContainer,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f))
-                      ) {
-                        Text(
-                          text = qualityLabel,
-                          color = colors.accent,
-                          style =
-                            MaterialTheme.typography.labelSmall.copy(
-                              fontFamily = SpaceMonoFontFamily,
-                              fontWeight = FontWeight.Bold,
-                              fontSize = 11.sp
-                            ),
-                          maxLines = 1,
-                          modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                      }
-
-                      Text(
-                        text = "$formatLabel • $sizeLabel",
-                        color = colors.textSecondary,
-                        style =
-                          MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = SpaceMonoFontFamily,
-                            fontSize = 11.sp
-                          ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                      )
-                    }
                   }
+                }
 
-                  Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(12.dp))
 
-                  Surface(
-                    color = colors.accent,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.size(36.dp)
-                  ) {
-                    Box(contentAlignment = Alignment.Center) {
-                      Icon(
-                        imageVector = UdmPixelIcons.DownloadArrow,
-                        contentDescription = "Download $qualityLabel",
-                        tint = colors.onAccent,
-                        modifier = Modifier.size(18.dp)
-                      )
-                    }
-                  }
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = m.title,
+                    color = colors.textPrimary,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                  Spacer(Modifier.height(2.dp))
+                  Text(
+                    text = subtitleText,
+                    color = colors.textSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                  )
+                }
+
+                IconButton(
+                  onClick = { onDismissItem(m) },
+                  modifier = Modifier.size(36.dp).testTag("detected_media_dismiss_$index")
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss item",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                  )
                 }
               }
             }
           }
         }
 
-        Spacer(Modifier.height(12.dp))
+        if (canScan) {
+          Spacer(Modifier.height(14.dp))
+          Row(
+            modifier =
+              Modifier.align(Alignment.CenterHorizontally)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable(enabled = !isScanning, onClick = onRescan)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("files_scan_again_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            Icon(
+              imageVector = Icons.Default.Refresh,
+              contentDescription = null,
+              tint = colors.accent,
+              modifier = Modifier.size(18.dp)
+            )
+            Text(
+              text = if (isScanning) "Scanning..." else "Scan again",
+              color = colors.accent,
+              fontWeight = FontWeight.Bold,
+              fontSize = 15.sp
+            )
+          }
+        }
+      }
+    }
+  }
+}
 
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          if (hiddenCount > 0) {
-            TextButton(onClick = { showSmallOverride = !showSmallOverride }) {
-              Text(
-                text = if (showSmallOverride) "Hide $hiddenCount small" else "Show $hiddenCount small",
-                color = colors.textSecondary,
-                fontSize = 12.sp
+@Composable
+private fun FilesFilterChip(
+  label: String,
+  count: Int?,
+  selected: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier
+) {
+  val colors = LocalUdmColors.current
+  Surface(
+    color = if (selected) colors.accentContainer else colors.background,
+    shape = RoundedCornerShape(22.dp),
+    border = BorderStroke(1.5.dp, if (selected) colors.accent else colors.border),
+    modifier = modifier.clip(RoundedCornerShape(22.dp)).clickable(onClick = onClick)
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+      Text(
+        text = label,
+        color = if (selected) colors.accent else colors.textPrimary,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        maxLines = 1
+      )
+      if (count != null) {
+        Box(
+          modifier =
+            Modifier.clip(RoundedCornerShape(6.dp))
+              .background(
+                if (selected) colors.accent.copy(alpha = 0.2f) else colors.raised
               )
-            }
-          } else {
-            Spacer(Modifier.width(1.dp))
-          }
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            if (canScan) {
-              TextButton(onClick = onRescan, enabled = !isScanning) {
-                Text(
-                  text = if (isScanning) "Scanning..." else "Scan page",
-                  color = colors.downloadActivity,
-                  fontWeight = FontWeight.SemiBold
-                )
-              }
-              Spacer(Modifier.width(4.dp))
-            }
-            TextButton(onClick = onDismiss) {
-              Text("Close", color = colors.accent, fontWeight = FontWeight.SemiBold)
-            }
-          }
+              .padding(horizontal = 6.dp, vertical = 1.dp),
+          contentAlignment = Alignment.Center
+        ) {
+          Text(
+            text = count.toString(),
+            color = if (selected) colors.accent else colors.textSecondary,
+            fontFamily = SpaceMonoFontFamily,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+          )
         }
       }
     }

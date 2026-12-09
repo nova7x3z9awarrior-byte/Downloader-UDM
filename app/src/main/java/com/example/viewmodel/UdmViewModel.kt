@@ -1,13 +1,16 @@
 package com.example.viewmodel
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.webkit.WebView
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -29,7 +32,9 @@ import com.example.data.StatsDailyEntity
 import com.example.data.TransferKind
 import com.example.data.TransferStatus
 import com.example.data.UdmSettings
+import com.example.data.UserScriptEntity
 import com.example.data.WatchEntity
+import com.example.engine.AdBlockEngine
 import com.example.engine.AdBlockStats
 import com.example.engine.DebridStatusResult
 import com.example.engine.DetectedMediaItem
@@ -43,16 +48,20 @@ import com.example.engine.TorrentFileEntry
 import com.example.engine.TorrentParser
 import com.example.engine.TransferLiveProgress
 import com.example.engine.UrlProbeResult
+import com.example.engine.UserScriptValidationResult
 import com.example.engine.VideoExtractorEngine
 import com.example.service.DownloadForegroundService
 import com.example.service.FeedSyncWorker
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -83,6 +92,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     db.downloadDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
   val liveProgress: StateFlow<Map<String, TransferLiveProgress>> = app.httpDownloadEngine.liveProgress
+
+  fun progressFlowFor(id: String): Flow<TransferLiveProgress?> = app.httpDownloadEngine.progressFlowFor(id)
+
+  val userScripts: StateFlow<List<UserScriptEntity>> =
+    db.userScriptDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  @Volatile private var cachedApprovedUserScripts: List<UserScriptEntity> = emptyList()
 
   val statsDaily: StateFlow<List<StatsDailyEntity>> =
     db.statsDao().observeAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -181,12 +197,22 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
   private var searchJob: Job? = null
+  private val tabInspectJobs = ConcurrentHashMap<String, Job>()
+  private val detectionSessionCounter = AtomicLong(1L)
 
   init {
     restoreSavedTabs()
     refreshSystemWarnings()
     recoverInterruptedDownloads()
     FeedSyncWorker.schedulePeriodic(app)
+    viewModelScope.launch(Dispatchers.IO) {
+      app.httpDownloadEngine.ensurePublicCategorySubfolders()
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      db.userScriptDao().observeAll().collect { list ->
+        cachedApprovedUserScripts = list.filter { it.enabled && it.approvedByUser }
+      }
+    }
   }
 
   fun selectMainTab(tab: MainTab) {
@@ -203,11 +229,16 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun refreshSystemWarnings() {
     val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
     val ignoring =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
         pm.isIgnoringBatteryOptimizations(app.packageName)
       } else true
-    _isBatteryOptimized.value = !ignoring
+    val backgroundRestricted =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && am != null) {
+        am.isBackgroundRestricted
+      } else false
+    _isBatteryOptimized.value = !ignoring || backgroundRestricted
   }
 
   fun checkClipboardForLink() {
@@ -490,27 +521,43 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   fun getDefaultDownloadFolderPath(fileName: String, mimeType: String): String {
     val s = settings.value
     if (s.storageTreeUri.isNotBlank()) return s.storageTreeUri
-    val base = app.httpDownloadEngine.baseDownloadDir()
-    val targetDir =
-      if (s.sortByTypeSubfolders) File(base, FormatUtils.categorySubfolder(fileName, mimeType))
-      else base
-    if (!targetDir.exists()) targetDir.mkdirs()
-    return targetDir.absolutePath
+    val category = if (s.sortByTypeSubfolders) FormatUtils.categorySubfolder(fileName, mimeType) else ""
+    return app.httpDownloadEngine.publicDownloadDir(category).absolutePath
   }
 
   fun getSaveFolderPresets(): List<String> {
-    val base = app.httpDownloadEngine.baseDownloadDir()
+    app.httpDownloadEngine.ensurePublicCategorySubfolders()
     val dirs =
-      listOf(
-        File(base, "Videos"),
-        File(base, "Audio"),
-        File(base, "Archives"),
-        File(base, "Documents"),
-        File(base, "Files"),
-        base
-      )
-    dirs.forEach { if (!it.exists()) it.mkdirs() }
+      FormatUtils.DEFAULT_TYPE_SUBFOLDERS.map { cat ->
+        app.httpDownloadEngine.publicDownloadDir(cat)
+      } + app.httpDownloadEngine.publicDownloadDir("")
     return dirs.map { it.absolutePath }.distinct()
+  }
+
+  private fun resolveCategoryFromSavePath(
+    savePathOrTreeUri: String,
+    finalTitle: String,
+    mimeType: String,
+    sortByTypeSubfolders: Boolean
+  ): String {
+    val cleanPath = savePathOrTreeUri.trimEnd('/', '\\')
+    val publicRootPath = app.httpDownloadEngine.publicUdmRootDir().absolutePath.trimEnd('/', '\\')
+    return when {
+      cleanPath.startsWith("content://", ignoreCase = true) -> {
+        if (sortByTypeSubfolders) FormatUtils.categorySubfolder(finalTitle, mimeType) else "__ROOT__"
+      }
+      cleanPath.isBlank() -> {
+        if (sortByTypeSubfolders) FormatUtils.categorySubfolder(finalTitle, mimeType) else "__ROOT__"
+      }
+      cleanPath.equals(publicRootPath, ignoreCase = true) -> "__ROOT__"
+      else -> {
+        val matched =
+          FormatUtils.DEFAULT_TYPE_SUBFOLDERS.firstOrNull { cat ->
+            cleanPath.endsWith("/$cat", ignoreCase = true) || cleanPath.equals(cat, ignoreCase = true)
+          }
+        matched ?: if (sortByTypeSubfolders) FormatUtils.categorySubfolder(finalTitle, mimeType) else "__ROOT__"
+      }
+    }
   }
 
   fun submitConfirmedDownload(
@@ -550,6 +597,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val finalTitle = FormatUtils.sanitizeFileName(prefixedName)
 
     if (useSystemDownloadManager) {
+      val s = settings.value
+      val sub = resolveCategoryFromSavePath(savePathOrTreeUri, finalTitle, mimeType, s.sortByTypeSubfolders)
+      val dmSub = if (sub == "__ROOT__") "" else sub
       val result =
         app.httpDownloadEngine.enqueueViaSystemDownloadManager(
           title = finalTitle,
@@ -557,7 +607,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           referer = referer,
           userAgent = userAgent,
           mimeType = mimeType,
-          wifiOnly = wifiOnly
+          wifiOnly = wifiOnly,
+          categorySubfolder = dmSub
         )
       result
         .onSuccess { dmId ->
@@ -572,17 +623,22 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch(Dispatchers.IO) {
       val s = settings.value
       val isSafTree = savePathOrTreeUri.startsWith("content://", ignoreCase = true)
-      val targetDir =
-        if (!isSafTree && savePathOrTreeUri.isNotBlank()) File(savePathOrTreeUri).apply { if (!exists()) mkdirs() }
-        else File(getDefaultDownloadFolderPath(finalTitle, mimeType)).apply { if (!exists()) mkdirs() }
+      val selectedSubfolder =
+        resolveCategoryFromSavePath(savePathOrTreeUri, finalTitle, mimeType, s.sortByTypeSubfolders)
+      val stagingCat = if (selectedSubfolder == "__ROOT__") "" else selectedSubfolder
+      val stagingDir =
+        if (stagingCat.isNotBlank()) File(app.httpDownloadEngine.baseDownloadDir(), stagingCat)
+        else app.httpDownloadEngine.baseDownloadDir()
+      if (!stagingDir.exists()) stagingDir.mkdirs()
 
-      var destFile = File(targetDir, finalTitle)
-      if (destFile.exists()) {
+      var stagingFile = File(stagingDir, finalTitle)
+      val pubCheckDir = app.httpDownloadEngine.publicDownloadDir(stagingCat)
+      if (stagingFile.exists() || File(pubCheckDir, finalTitle).exists()) {
         val stem = finalTitle.substringBeforeLast('.', finalTitle)
         val ext = if (finalTitle.contains('.')) ".${finalTitle.substringAfterLast('.')}" else ""
         var idx = 1
-        while (destFile.exists() && idx < 500) {
-          destFile = File(targetDir, "$stem ($idx)$ext")
+        while ((stagingFile.exists() || File(pubCheckDir, stagingFile.name).exists()) && idx < 500) {
+          stagingFile = File(stagingDir, "$stem ($idx)$ext")
           idx++
         }
       }
@@ -600,7 +656,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             wifiOnly = wifiOnly,
             retryEnabled = retryEnabled,
             proxyAddress = if (useProxy) proxyAddress.trim() else "",
-            customTreeUri = if (isSafTree) savePathOrTreeUri else ""
+            customTreeUri = if (isSafTree) savePathOrTreeUri else "",
+            targetSubfolder = selectedSubfolder
           )
         )
 
@@ -609,8 +666,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
       val entity =
         DownloadEntity(
           id = id,
-          title = destFile.name,
+          title = stagingFile.name,
           url = cleanUrl,
+          originalUrl = cleanUrl,
           sourcePageUrl = sourcePageUrl,
           referer = referer,
           userAgent = userAgent,
@@ -619,7 +677,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           status = if (startImmediately) TransferStatus.QUEUED else TransferStatus.PAUSED,
           totalBytes = totalBytes.coerceAtLeast(-1L),
           partsCount = effectiveParts,
-          filePath = if (isSafTree) "" else destFile.absolutePath,
+          filePath = if (isSafTree) "" else stagingFile.absolutePath,
           safUri = "",
           metadataJson = encodedMeta,
           isPausedByRule = false,
@@ -661,6 +719,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
           id = id,
           title = FormatUtils.sanitizeFileName(title),
           url = url,
+          originalUrl = url,
           sourcePageUrl = sourcePageUrl,
           referer = referer,
           userAgent = userAgent,
@@ -682,9 +741,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun togglePauseResume(item: DownloadEntity) {
+    if (item.status == TransferStatus.PAUSING) return
     val s = settings.value
     if (item.status.isActive) {
-      viewModelScope.launch(Dispatchers.IO) { db.downloadDao().updateStatus(item.id, TransferStatus.PAUSED) }
       app.httpDownloadEngine.pause(item.id)
     } else {
       viewModelScope.launch(Dispatchers.IO) {
@@ -729,11 +788,20 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val sanitized = FormatUtils.sanitizeFileName(newName)
     viewModelScope.launch(Dispatchers.IO) {
       var updatedPath = item.filePath
+      if (item.safUri.isNotBlank()) {
+        runCatching {
+          val uri = Uri.parse(item.safUri)
+          val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, sanitized) }
+          app.contentResolver.update(uri, values, null, null)
+        }
+      }
       if (item.filePath.isNotBlank()) {
         val oldFile = File(item.filePath)
         if (oldFile.exists()) {
           val dest = File(oldFile.parentFile, sanitized)
           if (oldFile.renameTo(dest)) updatedPath = dest.absolutePath
+        } else if (oldFile.parentFile != null) {
+          updatedPath = File(oldFile.parentFile, sanitized).absolutePath
         }
       }
       db.downloadDao().upsert(item.copy(title = sanitized, filePath = updatedPath))
@@ -797,13 +865,32 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     _pendingRelink.value = null
   }
 
+  private fun resolveShareableUri(item: DownloadEntity): Uri? {
+    if (item.safUri.isNotBlank()) {
+      val contentUri = Uri.parse(item.safUri)
+      val readable =
+        runCatching {
+          app.contentResolver.openAssetFileDescriptor(contentUri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+      if (readable) return contentUri
+    }
+    if (item.filePath.isNotBlank()) {
+      val file = File(item.filePath)
+      if (file.exists()) {
+        return runCatching {
+          FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        }.getOrNull()
+      }
+    }
+    return null
+  }
+
   fun openDownloadedFile(item: DownloadEntity): Intent? {
-    val file = File(item.filePath)
-    if (!file.exists()) {
-      _snackbarMessages.tryEmit("File not found on disk")
+    val uri = resolveShareableUri(item)
+    if (uri == null) {
+      _snackbarMessages.tryEmit("File not found on storage")
       return null
     }
-    val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
     return Intent(Intent.ACTION_VIEW).apply {
       setDataAndType(uri, item.mimeType.ifBlank { "*/*" })
       addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -811,12 +898,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun shareDownloadedFile(item: DownloadEntity): Intent? {
-    val file = File(item.filePath)
-    if (!file.exists()) {
-      _snackbarMessages.tryEmit("File not found on disk")
+    val uri = resolveShareableUri(item)
+    if (uri == null) {
+      _snackbarMessages.tryEmit("File not found on storage")
       return null
     }
-    val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
     return Intent(Intent.ACTION_SEND).apply {
       type = item.mimeType.ifBlank { "*/*" }
       putExtra(Intent.EXTRA_STREAM, uri)
@@ -919,7 +1005,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun newBrowserTab(url: String = "", incognito: Boolean = false) {
+  fun newBrowserTab(
+    url: String = "",
+    incognito: Boolean = false,
+    switchToTab: Boolean = true
+  ) {
     val tab =
       BrowserTabState(
         id = UUID.randomUUID().toString(),
@@ -929,7 +1019,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         desktopMode = settings.value.desktopModeDefault
       )
     _browserTabs.update { it + tab }
-    _activeBrowserTabId.value = tab.id
+    if (switchToTab) {
+      _activeBrowserTabId.value = tab.id
+    }
     if (!incognito) persistNormalTabs()
   }
 
@@ -1030,13 +1122,84 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch(Dispatchers.IO) { db.blockedPopupDao().clearAll() }
   }
 
-  fun recordDetectedMedia(tabId: String, candidate: DetectedMediaItem) {
+  fun switchDetectionServerSession(
+    tabId: String,
+    serverIdentity: String,
+    pageUrl: String,
+    videoPageIdentity: String = ""
+  ): String {
+    tabInspectJobs.remove(tabId)?.cancel()
+    _isScanningBrowserMedia.value = false
+    val newSessionId = "${tabId}_s${detectionSessionCounter.incrementAndGet()}"
+    val cleanServer = serverIdentity.ifBlank { "default" }
+    _browserTabs.update { list ->
+      list.map { tab ->
+        if (tab.id != tabId) tab
+        else tab.copy(
+          activeDetectionSession =
+            DetectionSession(
+              sessionId = newSessionId,
+              tabId = tabId,
+              pageUrl = pageUrl.ifBlank { tab.url },
+              videoPageIdentity = videoPageIdentity.ifBlank { tab.title },
+              serverIdentity = cleanServer,
+              createdAt = System.currentTimeMillis(),
+              streams = emptyList(),
+              status = DetectionSessionStatus.ACTIVE
+            )
+        )
+      }
+    }
+    return newSessionId
+  }
+
+  fun dismissDetectedMedia(tabId: String, mediaUrl: String) {
     _browserTabs.update { list ->
       list.map { tab ->
         if (tab.id != tabId) tab
         else {
-          val exists = tab.detectedMedia.any { it.url == candidate.url }
-          if (exists) tab else tab.copy(detectedMedia = listOf(candidate) + tab.detectedMedia.take(24))
+          val filtered = tab.activeDetectionSession.streams.filterNot { it.url == mediaUrl }
+          tab.copy(activeDetectionSession = tab.activeDetectionSession.copy(streams = filtered))
+        }
+      }
+    }
+  }
+
+  fun clearDetectedMedia(tabId: String) {
+    tabInspectJobs.remove(tabId)?.cancel()
+    _isScanningBrowserMedia.value = false
+    _browserTabs.update { list ->
+      list.map { tab ->
+        if (tab.id != tabId) tab
+        else tab.copy(activeDetectionSession = tab.activeDetectionSession.copy(streams = emptyList()))
+      }
+    }
+  }
+
+  fun recordDetectedMedia(
+    tabId: String,
+    candidate: DetectedMediaItem,
+    expectedSessionId: String? = null
+  ) {
+    _browserTabs.update { list ->
+      list.map { tab ->
+        if (tab.id != tabId) tab
+        else {
+          val session = tab.activeDetectionSession
+          if (expectedSessionId != null && session.sessionId != expectedSessionId) {
+            // Stale async detection callback from superseded server session: ignore cleanly
+            tab
+          } else {
+            val taggedCandidate =
+              if (candidate.serverIdentity.isBlank()) candidate.copy(serverIdentity = session.serverIdentity)
+              else candidate
+            val exists = session.streams.any { it.url == taggedCandidate.url }
+            if (exists) tab
+            else {
+              val updatedStreams = listOf(taggedCandidate) + session.streams.take(47)
+              tab.copy(activeDetectionSession = session.copy(streams = updatedStreams))
+            }
+          }
         }
       }
     }
@@ -1045,74 +1208,103 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
   fun inspectTabMediaDownloads(tabId: String) {
     val tab = _browserTabs.value.firstOrNull { it.id == tabId } ?: return
     if (tab.url.isBlank() || tab.url.startsWith("about:")) return
-    viewModelScope.launch(Dispatchers.IO) {
-      _isScanningBrowserMedia.value = true
-      try {
-        val existingStreams = tab.detectedMedia.filter { it.isStream }.toList()
-        existingStreams.forEach { stream ->
-          val headers =
-            buildMap {
-              if (stream.referer.isNotBlank()) put("Referer", stream.referer)
-              if (stream.userAgent.isNotBlank()) put("User-Agent", stream.userAgent)
+    val targetSession = tab.activeDetectionSession
+    val expectedSessionId = targetSession.sessionId
+    tabInspectJobs.remove(tabId)?.cancel()
+    val job =
+      viewModelScope.launch(Dispatchers.IO) {
+        _isScanningBrowserMedia.value = true
+        _browserTabs.update { list ->
+          list.map { t ->
+            if (t.id == tabId && t.activeDetectionSession.sessionId == expectedSessionId) {
+              t.copy(activeDetectionSession = t.activeDetectionSession.copy(status = DetectionSessionStatus.SCANNING))
+            } else t
+          }
+        }
+        try {
+          val existingStreams = targetSession.streams.filter { it.isStream }.toList()
+          existingStreams.forEach { stream ->
+            if (_browserTabs.value.firstOrNull { it.id == tabId }?.activeDetectionSession?.sessionId != expectedSessionId) {
+              return@launch
             }
-          val variants =
-            when {
-              app.hlsDashEngine.isHls(stream.url) -> app.hlsDashEngine.inspectHlsVariants(stream.url, headers)
-              app.hlsDashEngine.isDash(stream.url) -> app.hlsDashEngine.inspectDashVariants(stream.url, headers)
-              else -> emptyList()
+            val headers =
+              buildMap {
+                if (stream.referer.isNotBlank()) put("Referer", stream.referer)
+                if (stream.userAgent.isNotBlank()) put("User-Agent", stream.userAgent)
+              }
+            val variants =
+              when {
+                app.hlsDashEngine.isHls(stream.url) -> app.hlsDashEngine.inspectHlsVariants(stream.url, headers)
+                app.hlsDashEngine.isDash(stream.url) -> app.hlsDashEngine.inspectDashVariants(stream.url, headers)
+                else -> emptyList()
+              }
+            variants.forEach { v ->
+              val qLabel = v.resolution.ifBlank { if (v.isAudioOnly) "Audio" else stream.qualityHint }
+              recordDetectedMedia(
+                tabId = tabId,
+                expectedSessionId = expectedSessionId,
+                candidate =
+                  DetectedMediaItem(
+                    url = v.url,
+                    title = stream.title.ifBlank { tab.title },
+                    mimeType = v.mimeType,
+                    extension = if (v.isAudioOnly) "m4a" else "mp4",
+                    sizeBytes = stream.sizeBytes,
+                    qualityHint = qLabel,
+                    referer = tab.url,
+                    userAgent = stream.userAgent,
+                    isAudio = v.isAudioOnly,
+                    isStream = true,
+                    serverIdentity = targetSession.serverIdentity
+                  )
+              )
             }
-          variants.forEach { v ->
-            val qLabel = v.resolution.ifBlank { if (v.isAudioOnly) "Audio" else stream.qualityHint }
+          }
+
+          val extraction = app.videoExtractorEngine.extract(tab.url)
+          if (_browserTabs.value.firstOrNull { it.id == tabId }?.activeDetectionSession?.sessionId != expectedSessionId) {
+            return@launch
+          }
+          extraction.formats.forEach { f ->
+            val ext =
+              when {
+                f.isStream -> "m3u8"
+                f.isAudioOnly -> "mp3"
+                f.mimeType.contains("webm", true) -> "webm"
+                else -> "mp4"
+              }
             recordDetectedMedia(
               tabId = tabId,
+              expectedSessionId = expectedSessionId,
               candidate =
                 DetectedMediaItem(
-                  url = v.url,
-                  title = stream.title.ifBlank { tab.title },
-                  mimeType = v.mimeType,
-                  extension = if (v.isAudioOnly) "m4a" else "mp4",
-                  sizeBytes = stream.sizeBytes,
-                  qualityHint = qLabel,
+                  url = f.url,
+                  title = extraction.title.ifBlank { tab.title },
+                  mimeType = f.mimeType,
+                  extension = ext,
+                  sizeBytes = f.estimatedBytes,
+                  qualityHint = f.quality,
                   referer = tab.url,
-                  userAgent = stream.userAgent,
-                  isAudio = v.isAudioOnly,
-                  isStream = true
+                  userAgent = VideoExtractorEngine.DEFAULT_UA,
+                  isAudio = f.isAudioOnly,
+                  isStream = f.isStream,
+                  serverIdentity = targetSession.serverIdentity
                 )
             )
           }
-        }
-
-        val extraction = app.videoExtractorEngine.extract(tab.url)
-        extraction.formats.forEach { f ->
-          val ext =
-            when {
-              f.isStream -> "m3u8"
-              f.isAudioOnly -> "mp3"
-              f.mimeType.contains("webm", true) -> "webm"
-              else -> "mp4"
+        } catch (_: Throwable) {
+        } finally {
+          _browserTabs.update { list ->
+            list.map { t ->
+              if (t.id == tabId && t.activeDetectionSession.sessionId == expectedSessionId) {
+                t.copy(activeDetectionSession = t.activeDetectionSession.copy(status = DetectionSessionStatus.ACTIVE))
+              } else t
             }
-          recordDetectedMedia(
-            tabId = tabId,
-            candidate =
-              DetectedMediaItem(
-                url = f.url,
-                title = extraction.title.ifBlank { tab.title },
-                mimeType = f.mimeType,
-                extension = ext,
-                sizeBytes = f.estimatedBytes,
-                qualityHint = f.quality,
-                referer = tab.url,
-                userAgent = com.example.engine.VideoExtractorEngine.DEFAULT_UA,
-                isAudio = f.isAudioOnly,
-                isStream = f.isStream
-              )
-          )
+          }
+          _isScanningBrowserMedia.value = false
         }
-      } catch (_: Throwable) {
-      } finally {
-        _isScanningBrowserMedia.value = false
       }
-    }
+    tabInspectJobs[tabId] = job
   }
 
   fun recordPageResource(tabId: String, resourceUrl: String) {
@@ -1184,6 +1376,57 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
       app.adBlockEngine.removeSiteRuleFromCache(host)
     }
   }
+
+  fun saveUserScript(
+    id: Long = 0L,
+    name: String,
+    matchPattern: String,
+    scriptCode: String,
+    enabled: Boolean = true,
+    approvedByUser: Boolean = true
+  ): UserScriptValidationResult {
+    val validation = AdBlockEngine.validateUserScript(name, matchPattern, scriptCode)
+    if (!validation.isValid) return validation
+    viewModelScope.launch(Dispatchers.IO) {
+      db.userScriptDao().upsert(
+        UserScriptEntity(
+          id = id,
+          name = name.trim(),
+          matchPattern = matchPattern.trim(),
+          scriptCode = scriptCode.trim(),
+          enabled = enabled,
+          approvedByUser = approvedByUser,
+          updatedAt = System.currentTimeMillis()
+        )
+      )
+      _snackbarMessages.tryEmit("User script saved")
+    }
+    return validation
+  }
+
+  fun toggleUserScript(script: UserScriptEntity) {
+    viewModelScope.launch(Dispatchers.IO) {
+      db.userScriptDao().setEnabled(script.id, !script.enabled)
+    }
+  }
+
+  fun setUserScriptApproved(id: Long, approved: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      db.userScriptDao().setApproved(id, approved)
+    }
+  }
+
+  fun deleteUserScript(id: Long) {
+    viewModelScope.launch(Dispatchers.IO) {
+      db.userScriptDao().deleteById(id)
+    }
+  }
+
+  fun buildUserScriptsJsForUrl(pageUrl: String): String =
+    app.adBlockEngine.buildUserScriptsInjectionJs(cachedApprovedUserScripts, pageUrl)
+
+  fun sanitizeNavigationUrl(rawUrl: String): String =
+    app.adBlockEngine.stripTrackingParameters(rawUrl, enabled = settings.value.stripTrackingParams)
 
   fun resetAdBlockStats() {
     app.adBlockEngine.resetStats()
@@ -1444,21 +1687,28 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
   fun resolveSearchEngineUrl(input: String, s: UdmSettings): String {
     val trimmed = input.trim()
-    if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return trimmed
-    if (!trimmed.contains(' ') && trimmed.contains('.')) {
-      return if (s.httpsFirst) "https://$trimmed" else "http://$trimmed"
-    }
-    val q = Uri.encode(trimmed)
-    return when (s.searchEngine) {
-      "Google" -> "https://www.google.com/search?q=$q"
-      "Bing" -> "https://www.bing.com/search?q=$q"
-      "Brave" -> "https://search.brave.com/search?q=$q"
-      "Startpage" -> "https://www.startpage.com/do/search?q=$q"
-      "Custom", "SearXNG" ->
-        if (s.customSearchTemplate.isNotBlank()) s.customSearchTemplate.replace("{query}", q)
-        else "https://searx.be/search?q=$q"
-      else -> "https://html.duckduckgo.com/?q=$q"
-    }
+    val rawUrl =
+      when {
+        trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
+        !trimmed.contains(' ') && trimmed.contains('.') -> {
+          if (s.httpsFirst) "https://$trimmed" else "http://$trimmed"
+        }
+        else -> {
+          val q = Uri.encode(trimmed)
+          when (s.searchEngine) {
+            "Google" -> "https://www.google.com/search?q=$q"
+            "Bing" -> "https://www.bing.com/search?q=$q"
+            "Brave" -> "https://search.brave.com/search?q=$q"
+            "Startpage" -> "https://www.startpage.com/do/search?q=$q"
+            "Custom", "SearXNG" ->
+              if (s.customSearchTemplate.isNotBlank()) s.customSearchTemplate.replace("{query}", q)
+              else "https://searx.be/search?q=$q"
+            else -> "https://html.duckduckgo.com/?q=$q"
+          }
+        }
+      }
+    val stripped = app.adBlockEngine.stripTrackingParameters(rawUrl, enabled = s.stripTrackingParams)
+    return app.adBlockEngine.upgradeHttpToHttpsIfEligible(stripped, s.httpsFirst)
   }
 
   override fun onCleared() {

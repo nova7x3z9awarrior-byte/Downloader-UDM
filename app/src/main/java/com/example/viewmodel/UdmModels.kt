@@ -34,6 +34,24 @@ enum class TransferSort(val label: String) {
   PROGRESS("Progress")
 }
 
+enum class DetectionSessionStatus {
+  ACTIVE,
+  SCANNING,
+  SUPERSEDED,
+  IDLE
+}
+
+data class DetectionSession(
+  val sessionId: String,
+  val tabId: String,
+  val pageUrl: String = "",
+  val videoPageIdentity: String = "",
+  val serverIdentity: String = "default",
+  val createdAt: Long = System.currentTimeMillis(),
+  val streams: List<DetectedMediaItem> = emptyList(),
+  val status: DetectionSessionStatus = DetectionSessionStatus.ACTIVE
+)
+
 data class BrowserTabState(
   val id: String,
   val title: String = "New Tab",
@@ -45,12 +63,19 @@ data class BrowserTabState(
   val canGoForward: Boolean = false,
   val desktopMode: Boolean = false,
   val isSecure: Boolean = true,
-  val detectedMedia: List<DetectedMediaItem> = emptyList(),
+  val activeDetectionSession: DetectionSession = DetectionSession(
+    sessionId = "${id}_s0",
+    tabId = id,
+    pageUrl = url
+  ),
   val pageResources: List<String> = emptyList(),
   val blockedOnPage: Int = 0,
   val renderGeneration: Int = 0,
   val softwareLayerFallback: Boolean = false
-)
+) {
+  val detectedMedia: List<DetectedMediaItem>
+    get() = activeDetectionSession.streams
+}
 
 data class SearchUiState(
   val query: String = "",
@@ -117,7 +142,7 @@ fun TransferStatus.matchesFilter(filter: TransferFilter): Boolean =
         this == TransferStatus.CHECKING ||
         this == TransferStatus.MOVING
     TransferFilter.SEEDING -> this == TransferStatus.SEEDING
-    TransferFilter.PAUSED -> this == TransferStatus.PAUSED
+    TransferFilter.PAUSED -> this == TransferStatus.PAUSED || this == TransferStatus.PAUSING
     TransferFilter.DONE -> this == TransferStatus.FINISHED || this == TransferStatus.COMPLETED
     TransferFilter.ERRORS -> this == TransferStatus.ERROR || this == TransferStatus.NEEDS_LINK
   }

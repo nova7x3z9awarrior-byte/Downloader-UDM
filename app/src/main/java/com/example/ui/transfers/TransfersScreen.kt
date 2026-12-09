@@ -1,5 +1,6 @@
 package com.example.ui.transfers
 
+import android.app.DownloadManager
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -96,6 +97,8 @@ import com.example.viewmodel.TransferSort
 import com.example.viewmodel.UdmViewModel
 import com.example.viewmodel.matchesFilter
 import java.io.File
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun TransfersScreen(
@@ -106,7 +109,6 @@ fun TransfersScreen(
   val colors = LocalUdmColors.current
   val context = LocalContext.current
   val downloads by viewModel.downloads.collectAsStateWithLifecycle()
-  val liveProgressMap by viewModel.liveProgress.collectAsStateWithLifecycle()
   val settings by viewModel.settings.collectAsStateWithLifecycle()
   val searchSources by viewModel.searchSources.collectAsStateWithLifecycle()
   val currentFilter by viewModel.transferFilter.collectAsStateWithLifecycle()
@@ -124,6 +126,7 @@ fun TransfersScreen(
   var propertiesTarget by remember { mutableStateOf<DownloadEntity?>(null) }
   var renameTarget by remember { mutableStateOf<DownloadEntity?>(null) }
   var relinkTarget by remember { mutableStateOf<DownloadEntity?>(null) }
+  var removeTarget by remember { mutableStateOf<Pair<DownloadEntity, Boolean>?>(null) }
 
   val torrentPickerLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
@@ -506,45 +509,19 @@ fun TransfersScreen(
           }
         }
 
-        // Optional Speed Totals banner
+        // Optional Speed Totals banner (collects liveProgress in isolated child scope)
         if (settings.showSpeedTotals) {
-          val totalDlSpeed = liveProgressMap.values.sumOf { it.speedBytesPerSec }
-          val activeCount = downloads.count { it.status.isActive }
-          Surface(
-            color = colors.card,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, colors.border),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-              Text(
-                "↓ ${FormatUtils.formatSpeed(totalDlSpeed)} · $activeCount active",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = SpaceMonoFontFamily),
-                color = colors.downloadActivity,
-                fontWeight = FontWeight.SemiBold
-              )
-              Text(
-                if (activeCount > 0) "Pause all" else "Resume all",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.accent,
-                modifier =
-                  Modifier.clip(RoundedCornerShape(8.dp))
-                    .clickable {
-                      if (activeCount > 0) viewModel.pauseAll() else viewModel.resumeAll()
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-              )
-            }
-          }
+          SpeedTotalsBanner(
+            downloads = downloads,
+            liveProgressFlow = viewModel.liveProgress,
+            onPauseAll = { viewModel.pauseAll() },
+            onResumeAll = { viewModel.resumeAll() }
+          )
         }
 
         // Active / Completed Transfers list
         LazyColumn(
-          modifier = Modifier.fillMaxSize(),
+          modifier = Modifier.fillMaxSize().testTag("transfers_list"),
           contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 92.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -553,49 +530,44 @@ fun TransfersScreen(
             key = { it.id },
             contentType = { "transfer_card" }
           ) { item ->
-            val live = liveProgressMap[item.id]
+            val progressFlow = remember(item.id) { viewModel.progressFlowFor(item.id) }
+            val canSwipePauseResume = settings.swipeActionsEnabled && !item.status.isCompleted
             val dismissState =
               rememberSwipeToDismissBoxState(
                 confirmValueChange = { valState ->
-                  if (!settings.swipeActionsEnabled) return@rememberSwipeToDismissBoxState false
-                  when (valState) {
-                    SwipeToDismissBoxValue.EndToStart -> {
-                      viewModel.removeTransfer(item, deleteFile = false)
-                      true
-                    }
-                    SwipeToDismissBoxValue.StartToEnd -> {
-                      viewModel.togglePauseResume(item)
-                      false
-                    }
-                    else -> false
+                  if (canSwipePauseResume && valState == SwipeToDismissBoxValue.StartToEnd) {
+                    viewModel.togglePauseResume(item)
                   }
+                  // Never dismiss or remove transfers on swipe.
+                  false
                 }
               )
             SwipeToDismissBox(
               state = dismissState,
               backgroundContent = {
-                val isPauseSwipe = dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd
-                Box(
-                  modifier =
-                    Modifier.fillMaxSize()
-                      .clip(RoundedCornerShape(14.dp))
-                      .background(if (isPauseSwipe) colors.accentContainer else colors.error.copy(alpha = 0.2f))
-                      .padding(horizontal = 20.dp),
-                  contentAlignment = if (isPauseSwipe) Alignment.CenterStart else Alignment.CenterEnd
-                ) {
-                  Text(
-                    text = if (isPauseSwipe) (if (item.status.isActive) "Pause" else "Resume") else "Remove",
-                    color = if (isPauseSwipe) colors.accent else colors.error,
-                    fontWeight = FontWeight.SemiBold
-                  )
+                if (canSwipePauseResume && dismissState.targetValue == SwipeToDismissBoxValue.StartToEnd) {
+                  Box(
+                    modifier =
+                      Modifier.fillMaxSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.accentContainer)
+                        .padding(horizontal = 20.dp),
+                    contentAlignment = Alignment.CenterStart
+                  ) {
+                    Text(
+                      text = if (item.status.isActive) "Pause" else "Resume",
+                      color = colors.accent,
+                      fontWeight = FontWeight.SemiBold
+                    )
+                  }
                 }
               },
-              enableDismissFromStartToEnd = settings.swipeActionsEnabled,
-              enableDismissFromEndToStart = settings.swipeActionsEnabled
+              enableDismissFromStartToEnd = canSwipePauseResume,
+              enableDismissFromEndToStart = false
             ) {
               TransferCard(
                 item = item,
-                live = live,
+                liveProgressFlow = progressFlow,
                 layoutStyle = settings.transferLayoutStyle,
                 nameLines = settings.transferNameLines,
                 showFileTypeIcon = settings.showFileTypeIcons,
@@ -612,13 +584,17 @@ fun TransfersScreen(
                 },
                 onOpenFolder = {
                   val parent = File(item.filePath).parentFile
-                  val intent =
+                  val folderIntent =
                     Intent(Intent.ACTION_VIEW).apply {
                       setDataAndType(Uri.parse(parent?.absolutePath ?: ""), "resource/folder")
                     }
-                  runCatching { context.startActivity(intent) }
+                  runCatching { context.startActivity(folderIntent) }
                     .onFailure {
-                      viewModel.copyToClipboard("Folder path", parent?.absolutePath ?: "")
+                      runCatching {
+                        context.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS))
+                      }.onFailure {
+                        viewModel.copyToClipboard("Folder path", parent?.absolutePath ?: "Download/UDM")
+                      }
                     }
                 },
                 onRedownload = { viewModel.restartTransfer(item) },
@@ -629,8 +605,8 @@ fun TransfersScreen(
                   viewModel.copyToClipboard("Download", "${item.title}\n${item.url}")
                 },
                 onProperties = { propertiesTarget = item },
-                onRemove = { del ->
-                  viewModel.removeTransfer(item, deleteFile = del)
+                onRemoveRequest = { preselectDelete ->
+                  removeTarget = item to preselectDelete
                 }
               )
             }
@@ -720,6 +696,59 @@ fun TransfersScreen(
   propertiesTarget?.let { item ->
     TransferPropertiesDialog(item = item, onDismiss = { propertiesTarget = null })
   }
+
+  removeTarget?.let { (item, preselectDelete) ->
+    RemoveTransferConfirmDialog(
+      item = item,
+      initialDeleteFile = preselectDelete,
+      onDismiss = { removeTarget = null },
+      onConfirm = { deleteFile ->
+        removeTarget = null
+        viewModel.removeTransfer(item, deleteFile = deleteFile)
+      }
+    )
+  }
+}
+
+@Composable
+private fun SpeedTotalsBanner(
+  downloads: List<DownloadEntity>,
+  liveProgressFlow: StateFlow<Map<String, TransferLiveProgress>>,
+  onPauseAll: () -> Unit,
+  onResumeAll: () -> Unit
+) {
+  val colors = LocalUdmColors.current
+  val liveMap by liveProgressFlow.collectAsStateWithLifecycle()
+  val totalDlSpeed = liveMap.values.sumOf { it.speedBytesPerSec }
+  val activeCount = downloads.count { it.status.isActive }
+  Surface(
+    color = colors.card,
+    shape = RoundedCornerShape(12.dp),
+    border = BorderStroke(1.dp, colors.border),
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+      Text(
+        "↓ ${FormatUtils.formatSpeed(totalDlSpeed)} · $activeCount active",
+        style = MaterialTheme.typography.labelMedium.copy(fontFamily = SpaceMonoFontFamily),
+        color = colors.downloadActivity,
+        fontWeight = FontWeight.SemiBold
+      )
+      Text(
+        if (activeCount > 0) "Pause all" else "Resume all",
+        style = MaterialTheme.typography.labelLarge,
+        color = colors.accent,
+        modifier =
+          Modifier.clip(RoundedCornerShape(8.dp))
+            .clickable { if (activeCount > 0) onPauseAll() else onResumeAll() }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+      )
+    }
+  }
 }
 
 @Composable
@@ -770,7 +799,7 @@ private fun DiscoveryCard(
 @Composable
 private fun TransferCard(
   item: DownloadEntity,
-  live: TransferLiveProgress?,
+  liveProgressFlow: Flow<TransferLiveProgress?>,
   layoutStyle: TransferLayoutStyle,
   nameLines: Int,
   showFileTypeIcon: Boolean,
@@ -784,10 +813,11 @@ private fun TransferCard(
   onCopyLink: () -> Unit,
   onCopyLinkAndName: () -> Unit,
   onProperties: () -> Unit,
-  onRemove: (deleteFile: Boolean) -> Unit
+  onRemoveRequest: (preselectDeleteFile: Boolean) -> Unit
 ) {
   val colors = LocalUdmColors.current
   var menuExpanded by remember { mutableStateOf(false) }
+  val live by liveProgressFlow.collectAsStateWithLifecycle(initialValue = null)
 
   val effectiveStatus = live?.status ?: item.status
   val effectiveDownloaded = live?.downloadedBytes ?: item.downloadedBytes
@@ -804,7 +834,7 @@ private fun TransferCard(
     when {
       effectiveStatus.isCompleted -> colors.success
       effectiveStatus == TransferStatus.ERROR || effectiveStatus == TransferStatus.NEEDS_LINK -> colors.error
-      effectiveStatus == TransferStatus.PAUSED -> colors.textSecondary
+      effectiveStatus == TransferStatus.PAUSED || effectiveStatus == TransferStatus.PAUSING -> colors.textSecondary
       else -> colors.downloadActivity
     }
 
@@ -885,7 +915,11 @@ private fun TransferCard(
         }
 
         if (!effectiveStatus.isCompleted) {
-          IconButton(onClick = onTogglePauseResume, modifier = Modifier.size(44.dp)) {
+          IconButton(
+            onClick = onTogglePauseResume,
+            enabled = effectiveStatus != TransferStatus.PAUSING,
+            modifier = Modifier.size(44.dp).testTag("transfer_pause_resume_${item.id}")
+          ) {
             Icon(
               imageVector = if (effectiveStatus.isActive) Icons.Default.Pause else Icons.Default.PlayArrow,
               contentDescription = if (effectiveStatus.isActive) "Pause" else "Resume",
@@ -895,7 +929,10 @@ private fun TransferCard(
         }
 
         Box {
-          IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(44.dp)) {
+          IconButton(
+            onClick = { menuExpanded = true },
+            modifier = Modifier.size(44.dp).testTag("transfer_more_button_${item.id}")
+          ) {
             Icon(Icons.Default.MoreVert, contentDescription = "More actions", tint = colors.textSecondary)
           }
           DropdownMenu(
@@ -912,11 +949,20 @@ private fun TransferCard(
               DropdownMenuItem(text = { Text("Copy download link", color = colors.textPrimary) }, onClick = { menuExpanded = false; onCopyLink() })
               DropdownMenuItem(text = { Text("Copy/Move/Rename file(s)", color = colors.textPrimary) }, onClick = { menuExpanded = false; onRename() })
               DropdownMenuItem(text = { Text("Properties", color = colors.textPrimary) }, onClick = { menuExpanded = false; onProperties() })
-              DropdownMenuItem(text = { Text("Remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(false) })
-              DropdownMenuItem(text = { Text("Delete file & remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(true) })
+              DropdownMenuItem(
+                text = { Text("Remove", color = colors.error) },
+                onClick = { menuExpanded = false; onRemoveRequest(false) },
+                modifier = Modifier.testTag("transfer_menu_remove_${item.id}")
+              )
+              DropdownMenuItem(
+                text = { Text("Delete file & remove", color = colors.error) },
+                onClick = { menuExpanded = false; onRemoveRequest(true) },
+                modifier = Modifier.testTag("transfer_menu_delete_remove_${item.id}")
+              )
             } else {
               DropdownMenuItem(
                 text = { Text(if (effectiveStatus.isActive) "Pause" else "Resume", color = colors.accent) },
+                enabled = effectiveStatus != TransferStatus.PAUSING,
                 onClick = { menuExpanded = false; onTogglePauseResume() }
               )
               DropdownMenuItem(text = { Text("Restart", color = colors.textPrimary) }, onClick = { menuExpanded = false; onRedownload() })
@@ -925,8 +971,16 @@ private fun TransferCard(
               DropdownMenuItem(text = { Text("Copy link + file name", color = colors.textPrimary) }, onClick = { menuExpanded = false; onCopyLinkAndName() })
               DropdownMenuItem(text = { Text("Rename file", color = colors.textPrimary) }, onClick = { menuExpanded = false; onRename() })
               DropdownMenuItem(text = { Text("Properties", color = colors.textPrimary) }, onClick = { menuExpanded = false; onProperties() })
-              DropdownMenuItem(text = { Text("Remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(false) })
-              DropdownMenuItem(text = { Text("Delete file & remove", color = colors.error) }, onClick = { menuExpanded = false; onRemove(true) })
+              DropdownMenuItem(
+                text = { Text("Remove", color = colors.error) },
+                onClick = { menuExpanded = false; onRemoveRequest(false) },
+                modifier = Modifier.testTag("transfer_menu_remove_${item.id}")
+              )
+              DropdownMenuItem(
+                text = { Text("Delete file & remove", color = colors.error) },
+                onClick = { menuExpanded = false; onRemoveRequest(true) },
+                modifier = Modifier.testTag("transfer_menu_delete_remove_${item.id}")
+              )
             }
           }
         }

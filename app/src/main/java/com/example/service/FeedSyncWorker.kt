@@ -88,8 +88,10 @@ class FeedSyncWorker(
         PeriodicWorkRequestBuilder<FeedSyncWorker>(6, TimeUnit.HOURS)
           .setConstraints(constraints)
           .build()
-      WorkManager.getInstance(context)
-        .enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, req)
+      runCatching {
+        WorkManager.getInstance(context)
+          .enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, req)
+      }
     }
   }
 }

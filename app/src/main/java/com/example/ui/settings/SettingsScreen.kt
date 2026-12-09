@@ -1,7 +1,11 @@
 package com.example.ui.settings
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -69,10 +74,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.icons.UdmPixelIcons
 import com.example.ui.theme.LocalUdmColors
 import com.example.viewmodel.UdmViewModel
+
+fun buildBatteryUsageSettingsIntent(context: Context): Intent {
+  val appInfoIntent =
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+      data = Uri.fromParts("package", context.packageName, null)
+    }
+  return if (appInfoIntent.resolveActivity(context.packageManager) != null) {
+    appInfoIntent
+  } else {
+    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+  }
+}
 
 private data class SettingsRowDef(
   val dest: SettingsDest,
@@ -88,15 +106,6 @@ fun SettingsScreen(
   viewModel: UdmViewModel,
   modifier: Modifier = Modifier
 ) {
-  val colors = LocalUdmColors.current
-  val context = LocalContext.current
-  val keyboard = LocalSoftwareKeyboardController.current
-  val settings by viewModel.settings.collectAsStateWithLifecycle()
-  val isBatteryOptimized by viewModel.isBatteryOptimized.collectAsStateWithLifecycle()
-  val searchSources by viewModel.searchSources.collectAsStateWithLifecycle()
-  val feeds by viewModel.feeds.collectAsStateWithLifecycle()
-  val watches by viewModel.watches.collectAsStateWithLifecycle()
-
   var subStack by remember { mutableStateOf<List<SettingsDest>>(emptyList()) }
   var searchQuery by remember { mutableStateOf("") }
 
@@ -109,6 +118,25 @@ fun SettingsScreen(
     )
     return
   }
+
+  val colors = LocalUdmColors.current
+  val context = LocalContext.current
+  val keyboard = LocalSoftwareKeyboardController.current
+  val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val isBatteryOptimized by viewModel.isBatteryOptimized.collectAsStateWithLifecycle()
+  val searchSources by viewModel.searchSources.collectAsStateWithLifecycle()
+  val feeds by viewModel.feeds.collectAsStateWithLifecycle()
+  val watches by viewModel.watches.collectAsStateWithLifecycle()
+
+  LifecycleResumeEffect(Unit) {
+    viewModel.refreshSystemWarnings()
+    onPauseOrDispose {}
+  }
+
+  val batterySettingsLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+      viewModel.refreshSystemWarnings()
+    }
 
   val enabledSources = searchSources.count { it.enabled }.coerceAtLeast(1)
   val speedSummary =
@@ -138,7 +166,7 @@ fun SettingsScreen(
             settings.popupPolicy != "ALLOW" -> "Pop-ups: ${settings.popupPolicy.lowercase()}"
             else -> "Blocking off"
           },
-          "filter lists popup adblock search engine text size dark pages pull to refresh"
+          "filter lists popup adblock search engine text size dark pages pull to refresh user scripts gpc tracking"
         ),
         SettingsRowDef(SettingsDest.NOTIFICATIONS, "General", Icons.Outlined.Notifications, "Notifications", if (settings.notificationsEnabled) "On" else "Off", "alerts"),
         SettingsRowDef(SettingsDest.BACKUP, "General", Icons.Outlined.Upload, "Backup and restore", "Settings and downl...", "export import json"),
@@ -176,24 +204,22 @@ fun SettingsScreen(
   val grouped = remember(visibleRows) { visibleRows.groupBy { it.group } }
 
   LazyColumn(
-    modifier = modifier.fillMaxSize().background(colors.background),
+    modifier = modifier.fillMaxSize().background(colors.background).testTag("settings_list"),
     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-    verticalArrangement = Arrangement.spacedBy(12.dp)
+    verticalArrangement = Arrangement.spacedBy(0.dp)
   ) {
-    // Header matching Screenshot 2
-    item {
+    item(key = "settings_header") {
       Text(
         "SETTINGS",
         style = MaterialTheme.typography.titleLarge,
         color = colors.textPrimary,
         fontWeight = FontWeight.Bold,
         letterSpacing = 0.8.sp,
-        modifier = Modifier.padding(vertical = 4.dp)
+        modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
       )
     }
 
-    // Search settings bar matching Screenshot 2
-    item {
+    item(key = "settings_search") {
       OutlinedTextField(
         value = searchQuery,
         onValueChange = { searchQuery = it },
@@ -225,14 +251,16 @@ fun SettingsScreen(
             cursorColor = colors.accent
           ),
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth().testTag("settings_search_input")
+        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).testTag("settings_search_input")
       )
     }
 
-    // Needs attention section matching Screenshot 2
     if (searchQuery.isBlank() && isBatteryOptimized) {
-      item {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      item(key = "settings_battery_warning") {
+        Column(
+          modifier = Modifier.padding(bottom = 12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
           Text(
             "Needs attention",
             style = MaterialTheme.typography.bodySmall,
@@ -264,12 +292,20 @@ fun SettingsScreen(
                   color = colors.textPrimary,
                   fontWeight = FontWeight.SemiBold
                 )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                  "Open Battery usage → turn on Allow background usage (Unrestricted).",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = colors.textSecondary
+                )
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(
                   onClick = {
-                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    runCatching { context.startActivity(intent) }
-                    viewModel.refreshSystemWarnings()
+                    val intent = buildBatteryUsageSettingsIntent(context)
+                    runCatching { batterySettingsLauncher.launch(intent) }
+                      .onFailure {
+                        runCatching { context.startActivity(intent) }
+                      }
                   },
                   border = BorderStroke(1.dp, colors.border),
                   colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.raised),
@@ -290,40 +326,46 @@ fun SettingsScreen(
       }
     }
 
-    // Grouped Settings Cards matching Screenshot 2
     grouped.forEach { (groupName, rows) ->
-      item(key = groupName) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text(
-            groupName,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.textSecondary,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(start = 2.dp, top = 6.dp)
-          )
-          Surface(
-            color = colors.card,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, colors.border),
-            modifier = Modifier.fillMaxWidth()
-          ) {
-            Column {
-              rows.forEachIndexed { idx, row ->
-                SettingsListRow(
-                  row = row,
-                  onClick = {
-                    keyboard?.hide()
-                    searchQuery = ""
-                    subStack = listOf(row.dest)
-                  }
-                )
-                if (idx < rows.lastIndex) {
-                  HorizontalDivider(
-                    color = colors.border.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(start = 60.dp)
-                  )
-                }
+      item(key = "header_$groupName") {
+        Text(
+          groupName,
+          style = MaterialTheme.typography.bodySmall,
+          color = colors.textSecondary,
+          fontWeight = FontWeight.Medium,
+          modifier = Modifier.padding(start = 2.dp, top = 6.dp, bottom = 8.dp)
+        )
+      }
+      itemsIndexed(rows, key = { _, row -> "row_${row.dest.name}" }) { idx, row ->
+        val topRadius = if (idx == 0) 16.dp else 0.dp
+        val bottomRadius = if (idx == rows.lastIndex) 16.dp else 0.dp
+        Surface(
+          color = colors.card,
+          shape = RoundedCornerShape(
+            topStart = topRadius,
+            topEnd = topRadius,
+            bottomStart = bottomRadius,
+            bottomEnd = bottomRadius
+          ),
+          border = BorderStroke(1.dp, colors.border),
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(bottom = if (idx == rows.lastIndex) 12.dp else 0.dp)
+        ) {
+          Column {
+            SettingsListRow(
+              row = row,
+              onClick = {
+                keyboard?.hide()
+                searchQuery = ""
+                subStack = listOf(row.dest)
               }
+            )
+            if (idx < rows.lastIndex) {
+              HorizontalDivider(
+                color = colors.border.copy(alpha = 0.7f),
+                modifier = Modifier.padding(start = 60.dp)
+              )
             }
           }
         }

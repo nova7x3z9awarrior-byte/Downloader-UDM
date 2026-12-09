@@ -6,7 +6,9 @@ import com.example.data.FilterListDao
 import com.example.data.FilterListEntity
 import com.example.data.SiteRuleDao
 import com.example.data.SiteRuleEntity
+import com.example.data.UserScriptEntity
 import java.io.File
+import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -15,6 +17,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 import okhttp3.Request
+
+data class UserScriptValidationResult(val isValid: Boolean, val errorMessage: String? = null)
 
 enum class AdResourceType {
   DOCUMENT,
@@ -149,6 +153,7 @@ class AdBlockEngine(
   private val listCatalogMap = ConcurrentHashMap<String, FilterListEntity>()
   private val snapshotRef = AtomicReference(buildDefaultBaselineSnapshot())
   private val siteRuleCache = ConcurrentHashMap<String, SiteRuleEntity>()
+  private val httpsFailedHosts = ConcurrentHashMap<String, Long>()
 
   private val checkedCounter = AtomicLong(0L)
   private val blockedCounter = AtomicLong(0L)
@@ -262,6 +267,106 @@ class AdBlockEngine(
         ?: PublicSuffixHelper.registrableDomain(normalized)?.let { siteRuleCache[it] }
         ?: return globalDefault
     return if (rule.popupPolicy == "DEFAULT") globalDefault else rule.popupPolicy
+  }
+
+  fun upgradeHttpToHttpsIfEligible(url: String, httpsFirst: Boolean): String {
+    if (!httpsFirst || !url.startsWith("http://", ignoreCase = true)) return url
+    val host = PublicSuffixHelper.extractHost(url) ?: return url
+    if (PublicSuffixHelper.isPrivateOrLanHost(host)) return url
+    if (isHttpsFailedHost(host)) return url
+    return "https://" + url.substring(7)
+  }
+
+  fun markHttpsFailed(urlOrHost: String) {
+    val host = PublicSuffixHelper.extractHost(urlOrHost) ?: PublicSuffixHelper.normalizeHost(urlOrHost) ?: return
+    if (httpsFailedHosts.size > 512) {
+      httpsFailedHosts.keys.take(128).forEach { httpsFailedHosts.remove(it) }
+    }
+    httpsFailedHosts[host] = System.currentTimeMillis()
+  }
+
+  fun clearHttpsFailure(urlOrHost: String) {
+    val host = PublicSuffixHelper.extractHost(urlOrHost) ?: PublicSuffixHelper.normalizeHost(urlOrHost) ?: return
+    httpsFailedHosts.remove(host)
+  }
+
+  fun isHttpsFailedHost(urlOrHost: String): Boolean {
+    val host = PublicSuffixHelper.extractHost(urlOrHost) ?: PublicSuffixHelper.normalizeHost(urlOrHost) ?: return false
+    val ts = httpsFailedHosts[host] ?: return false
+    if (System.currentTimeMillis() - ts > 30L * 60L * 1000L) {
+      httpsFailedHosts.remove(host)
+      return false
+    }
+    return true
+  }
+
+  fun stripTrackingParameters(
+    rawUrl: String,
+    pageHost: String? = null,
+    enabled: Boolean = true
+  ): String {
+    if (!enabled) return rawUrl
+    val effectiveHost = pageHost ?: PublicSuffixHelper.extractHost(rawUrl)
+    if (effectiveHost != null && isSiteDisabled(effectiveHost)) return rawUrl
+    return Companion.stripTrackingParameters(rawUrl)
+  }
+
+  fun gpcRequestHeaders(enabled: Boolean): Map<String, String> =
+    if (enabled) mapOf(GPC_HEADER_NAME to GPC_HEADER_VALUE) else emptyMap()
+
+  fun buildGpcScript(enabled: Boolean): String {
+    if (!enabled) return ""
+    return """
+      (function() {
+        try {
+          if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+            Object.defineProperty(Navigator.prototype, 'globalPrivacyControl', {
+              get: function() { return true; },
+              configurable: true
+            });
+          }
+          if (window.navigator) {
+            Object.defineProperty(window.navigator, 'globalPrivacyControl', {
+              get: function() { return true; },
+              configurable: true
+            });
+          }
+        } catch(e) {}
+      })();
+    """.trimIndent()
+  }
+
+  fun buildUserScriptsInjectionJs(scripts: List<UserScriptEntity>, pageUrl: String): String {
+    val matching =
+      scripts.filter { script ->
+        script.enabled &&
+          script.approvedByUser &&
+          matchesUserScriptPattern(script.matchPattern, pageUrl)
+      }
+    if (matching.isEmpty()) return ""
+    val blocks =
+      matching.joinToString("\n") { script ->
+        val safeId = script.id
+        """
+        if (!ran['$safeId:' + hrefKey]) {
+          ran['$safeId:' + hrefKey] = true;
+          try {
+            (function() {
+              ${script.scriptCode}
+            })();
+          } catch(e) {}
+        }
+        """.trimIndent()
+      }
+    return """
+      (function() {
+        try {
+          var hrefKey = String((window.location && window.location.href) || '');
+          var ran = window.__udmUserScriptsRan = window.__udmUserScriptsRan || {};
+          $blocks
+        } catch(e) {}
+      })();
+    """.trimIndent()
   }
 
   fun inferResourceType(
@@ -2332,6 +2437,135 @@ class AdBlockEngine(
         } catch(e) {}
       })(document, window);
       """.trimIndent()
+    }
+
+    const val GPC_HEADER_NAME = "Sec-GPC"
+    const val GPC_HEADER_VALUE = "1"
+
+    private val TRACKING_QUERY_PARAMS = setOf(
+      "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+      "utm_source_platform", "utm_creative_format", "utm_marketing_tactic",
+      "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid",
+      "mc_cid", "mc_eid", "igshid", "si", "_hsenc", "_hsmi", "mkt_tok",
+      "vero_conv", "vero_id", "oly_enc_id", "oly_anon_id", "spm", "scm",
+      "ref_src", "ref_url", "_ga", "_gl", "wickedid", "twclid"
+    )
+
+    private val PROTECTED_AUTH_PARAMS = setOf(
+      "code", "state", "nonce", "token", "access_token", "id_token", "client_id",
+      "redirect_uri", "sig", "signature", "expires", "policy", "key", "auth",
+      "checkout", "session", "session_id", "payment_intent"
+    )
+
+    fun stripTrackingParameters(rawUrl: String): String {
+      if (!rawUrl.startsWith("http://", true) && !rawUrl.startsWith("https://", true)) return rawUrl
+      val qIdx = rawUrl.indexOf('?')
+      if (qIdx < 0) return rawUrl
+
+      val host = PublicSuffixHelper.extractHost(rawUrl)
+      if (host != null && TRUSTED_AUTH_PAYMENT_DOMAINS.any { host == it || host.endsWith(".$it") }) {
+        return rawUrl
+      }
+
+      val hashIdx = rawUrl.indexOf('#', startIndex = qIdx)
+      val prefix = rawUrl.substring(0, qIdx)
+      val query = if (hashIdx >= 0) rawUrl.substring(qIdx + 1, hashIdx) else rawUrl.substring(qIdx + 1)
+      val fragment = if (hashIdx >= 0) rawUrl.substring(hashIdx) else ""
+      if (query.isEmpty()) return rawUrl
+
+      val parts = query.split('&').filter { it.isNotEmpty() }
+      val kept = ArrayList<String>(parts.size)
+      var removedAny = false
+      for (part in parts) {
+        val eqIdx = part.indexOf('=')
+        val key = (if (eqIdx >= 0) part.substring(0, eqIdx) else part).lowercase()
+        if (key in TRACKING_QUERY_PARAMS && key !in PROTECTED_AUTH_PARAMS) {
+          removedAny = true
+        } else {
+          kept.add(part)
+        }
+      }
+      if (!removedAny) return rawUrl
+      return if (kept.isEmpty()) "$prefix$fragment" else "$prefix?${kept.joinToString("&")}$fragment"
+    }
+
+    fun validateUserScript(name: String, matchPattern: String, scriptCode: String): UserScriptValidationResult {
+      if (name.trim().isBlank()) {
+        return UserScriptValidationResult(false, "Script name cannot be empty.")
+      }
+      val pat = matchPattern.trim()
+      if (pat.isBlank() || pat == "*" || pat == "*://*/*" || pat == "http://*/*" || pat == "https://*/*") {
+        return UserScriptValidationResult(false, "Specify a site pattern (for example https://example.com/* or *.example.com).")
+      }
+      val hostToken =
+        pat.removePrefix("https://").removePrefix("http://").removePrefix("*://").substringBefore('/')
+          .substringBefore(':')
+      if (hostToken.isBlank() || (!hostToken.contains('.') && hostToken != "localhost")) {
+        return UserScriptValidationResult(false, "Enter a valid domain pattern such as *.example.com or https://example.com/*.")
+      }
+      val code = scriptCode.trim()
+      if (code.isBlank()) {
+        return UserScriptValidationResult(false, "Script code cannot be empty.")
+      }
+      if (code.length > 65_536) {
+        return UserScriptValidationResult(false, "Script exceeds 64 KB safety limit.")
+      }
+      return UserScriptValidationResult(true)
+    }
+
+    fun matchesUserScriptPattern(pattern: String, pageUrl: String): Boolean {
+      val pat = pattern.trim()
+      if (pat.isBlank()) return false
+      if (!pageUrl.startsWith("http://", true) && !pageUrl.startsWith("https://", true)) return false
+      val uri = runCatching { URI(pageUrl) }.getOrNull() ?: return false
+      val pageHost = uri.host?.lowercase() ?: return false
+      val pageScheme = uri.scheme?.lowercase() ?: "https"
+      val pagePath = (uri.rawPath ?: "/").ifEmpty { "/" }
+
+      // Bare domain or *.domain shorthand
+      if (!pat.contains("://")) {
+        val cleanDom = pat.substringBefore('/').lowercase().removePrefix("*.")
+        val patIsWildcard = pat.startsWith("*.")
+        val hostOk =
+          if (patIsWildcard) pageHost == cleanDom || pageHost.endsWith(".$cleanDom")
+          else pageHost == cleanDom
+        if (!hostOk) return false
+        val pathPart = if (pat.contains('/')) "/" + pat.substringAfter('/') else "/*"
+        return globMatches(pathPart, pagePath)
+      }
+
+      val patScheme = pat.substringBefore("://").lowercase()
+      if (patScheme != "*" && patScheme != pageScheme) return false
+      val rest = pat.substringAfter("://")
+      val patHost = rest.substringBefore('/').substringBefore(':').lowercase()
+      val patPath = if (rest.contains('/')) "/" + rest.substringAfter('/') else "/*"
+
+      val hostOk =
+        if (patHost.startsWith("*.")) {
+          val base = patHost.removePrefix("*.")
+          pageHost == base || pageHost.endsWith(".$base")
+        } else {
+          pageHost == patHost
+        }
+      if (!hostOk) return false
+      return globMatches(patPath, pagePath)
+    }
+
+    private fun globMatches(glob: String, candidate: String): Boolean {
+      if (glob == "*" || glob == "/*") return true
+      val regexStr = buildString {
+        append('^')
+        for (ch in glob) {
+          when (ch) {
+            '*' -> append(".*")
+            '?' -> append('.')
+            '.', '+', '$', '^', '(', ')', '[', ']', '{', '}', '|', '\\' -> append('\\').append(ch)
+            else -> append(ch)
+          }
+        }
+        append('$')
+      }
+      return runCatching { Regex(regexStr, RegexOption.IGNORE_CASE).matches(candidate) }.getOrDefault(false)
     }
   }
 }

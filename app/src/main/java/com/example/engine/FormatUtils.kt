@@ -94,25 +94,105 @@ object FormatUtils {
     }
   }
 
+  val DEFAULT_TYPE_SUBFOLDERS = listOf("Video", "Audio", "Images", "Compressed", "Documents", "Other")
+
   fun categorySubfolder(fileName: String, mimeType: String): String {
     val lower = fileName.lowercase(Locale.US)
+    val mime = mimeType.lowercase(Locale.US).substringBefore(';').trim()
     return when {
-      mimeType.startsWith("video/") ||
+      mime.startsWith("video/") ||
         lower.endsWith(".mp4") ||
         lower.endsWith(".mkv") ||
         lower.endsWith(".webm") ||
-        lower.endsWith(".ts") -> "Videos"
-      mimeType.startsWith("audio/") ||
+        lower.endsWith(".ts") ||
+        lower.endsWith(".m4v") ||
+        lower.endsWith(".mov") ||
+        lower.endsWith(".avi") ||
+        lower.endsWith(".flv") ||
+        lower.endsWith(".3gp") ||
+        lower.endsWith(".wmv") ||
+        lower.endsWith(".mpeg") ||
+        lower.endsWith(".mpg") ||
+        lower.endsWith(".m3u8") ||
+        lower.endsWith(".mpd") -> "Video"
+      mime.startsWith("audio/") ||
         lower.endsWith(".mp3") ||
         lower.endsWith(".m4a") ||
         lower.endsWith(".opus") ||
+        lower.endsWith(".ogg") ||
         lower.endsWith(".aac") ||
-        lower.endsWith(".flac") -> "Audio"
-      lower.endsWith(".apk") -> "Packages"
-      lower.endsWith(".zip") || lower.endsWith(".rar") || lower.endsWith(".7z") || lower.endsWith(".tar.gz") ->
-        "Archives"
-      lower.endsWith(".pdf") || lower.endsWith(".epub") || lower.endsWith(".txt") -> "Documents"
-      else -> "Files"
+        lower.endsWith(".flac") ||
+        lower.endsWith(".wav") ||
+        lower.endsWith(".wma") ||
+        lower.endsWith(".amr") ||
+        lower.endsWith(".mid") ||
+        lower.endsWith(".midi") -> "Audio"
+      mime.startsWith("image/") ||
+        lower.endsWith(".jpg") ||
+        lower.endsWith(".jpeg") ||
+        lower.endsWith(".png") ||
+        lower.endsWith(".webp") ||
+        lower.endsWith(".gif") ||
+        lower.endsWith(".bmp") ||
+        lower.endsWith(".avif") ||
+        lower.endsWith(".heic") ||
+        lower.endsWith(".heif") ||
+        lower.endsWith(".svg") ||
+        lower.endsWith(".ico") ||
+        lower.endsWith(".tiff") ||
+        lower.endsWith(".tif") -> "Images"
+      mime.contains("zip") ||
+        mime.contains("rar") ||
+        mime.contains("7z") ||
+        mime.contains("compressed") ||
+        mime.contains("x-tar") ||
+        mime.contains("gzip") ||
+        mime.contains("x-bzip") ||
+        mime.contains("x-xz") ||
+        lower.endsWith(".zip") ||
+        lower.endsWith(".rar") ||
+        lower.endsWith(".7z") ||
+        lower.endsWith(".tar") ||
+        lower.endsWith(".gz") ||
+        lower.endsWith(".tgz") ||
+        lower.endsWith(".tar.gz") ||
+        lower.endsWith(".tar.bz2") ||
+        lower.endsWith(".tar.xz") ||
+        lower.endsWith(".bz2") ||
+        lower.endsWith(".xz") ||
+        lower.endsWith(".iso") ||
+        lower.endsWith(".cab") -> "Compressed"
+      mime.startsWith("text/") ||
+        mime.contains("pdf") ||
+        mime.contains("msword") ||
+        mime.contains("wordprocessingml") ||
+        mime.contains("spreadsheetml") ||
+        mime.contains("presentationml") ||
+        mime.contains("epub") ||
+        mime.contains("rtf") ||
+        mime.contains("vnd.ms-") ||
+        lower.endsWith(".pdf") ||
+        lower.endsWith(".doc") ||
+        lower.endsWith(".docx") ||
+        lower.endsWith(".xls") ||
+        lower.endsWith(".xlsx") ||
+        lower.endsWith(".ppt") ||
+        lower.endsWith(".pptx") ||
+        lower.endsWith(".txt") ||
+        lower.endsWith(".epub") ||
+        lower.endsWith(".mobi") ||
+        lower.endsWith(".csv") ||
+        lower.endsWith(".rtf") ||
+        lower.endsWith(".odt") ||
+        lower.endsWith(".ods") ||
+        lower.endsWith(".odp") ||
+        lower.endsWith(".md") ||
+        lower.endsWith(".srt") ||
+        lower.endsWith(".vtt") ||
+        lower.endsWith(".ass") ||
+        lower.endsWith(".json") ||
+        lower.endsWith(".xml") -> "Documents"
+      else -> "Other"
     }
   }
 }

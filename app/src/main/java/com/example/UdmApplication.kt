@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import android.webkit.CookieManager
+import androidx.work.Configuration
 import com.example.data.SettingsDataStore
 import com.example.data.UdmDatabase
 import com.example.engine.AdBlockEngine
@@ -27,7 +28,10 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 
-class UdmApplication : Application() {
+class UdmApplication : Application(), Configuration.Provider {
+
+  override val workManagerConfiguration: Configuration
+    get() = Configuration.Builder().build()
 
   lateinit var database: UdmDatabase
     private set
